@@ -1121,9 +1121,15 @@ def test_db_spec2pep_forward_no_cache(tiny_config):
     )
     db_model = DbSpec2Pep(tokenizer=tokenizer)
 
-    # Mock the _forward_step method to confirm it's called
+    # Mock the _forward_step method to confirm it's called. It returns the
+    # scores and tokens for both the sequence and its (chimeric) complement.
     db_model._forward_step = unittest.mock.MagicMock(
-        return_value=(torch.zeros(1, 5, 25), torch.zeros(1, 4))
+        return_value=(
+            torch.zeros(1, 5, 25),
+            torch.zeros(1, 4),
+            torch.zeros(1, 5, 25),
+            torch.zeros(1, 4),
+        )
     )
 
     # Create a batch without pre-computed encoder outputs

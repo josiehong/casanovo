@@ -218,6 +218,17 @@ class Spec2Pep(pl.LightningModule):
         # model is then identical to the plain CTC decoder.
         self.inter_ctc_layers = tuple(kwargs.pop("inter_ctc_layers", ()) or ())
         self.inter_ctc_weight = float(kwargs.pop("inter_ctc_weight", 0.5))
+        # Chimeric slot branches: layers stacked on the shared decoder, one
+        # set per slot, each reading the other slot's frames. They start as
+        # the identity, so a checkpoint without them loads and predicts as
+        # before. The base can be held fixed for the first steps, so the
+        # new layers learn against the decoder they were added to.
+        self.branch_layers = int(kwargs.pop("chimera_branch_layers", 0) or 0)
+        self.freeze_base_steps = int(
+            kwargs.pop("chimera_freeze_base_steps", 0) or 0
+        )
+        if self.branch_layers and not chimera:
+            raise ValueError("chimera_branch_layers needs chimera mode")
         self.decoder = PeptideDecoder(
             n_tokens=self.tokenizer,
             d_model=dim_model,
@@ -227,6 +238,8 @@ class Spec2Pep(pl.LightningModule):
             dropout=dropout,
             max_charge=max_charge,
             inter_ctc_layers=self.inter_ctc_layers,
+            branch_layers=self.branch_layers,
+            slot_split=1 + decoder_frames // 2,
         )
         # The decoder keeps only the layers it has, so take its list back as
         # the effective one. Holding the raw request here would let the gate
@@ -2393,6 +2406,47 @@ class Spec2Pep(pl.LightningModule):
             "hp/optimizer_cosine_schedule_period_iters",
             self.cosine_schedule_period_iters,
         )
+
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        """
+        Let a checkpoint without slot branches load into a model with them.
+
+        The branch layers the checkpoint lacks keep their fresh
+        initialisation, which is the identity, so the model predicts as
+        the checkpoint did until it trains.
+        """
+        state = checkpoint["state_dict"]
+        missing = [
+            key
+            for key in self.state_dict()
+            if key.startswith(("decoder.branch_a.", "decoder.branch_b."))
+            and key not in state
+        ]
+        if not missing:
+            return
+        own = self.state_dict()
+        for key in missing:
+            state[key] = own[key]
+        logger.info(
+            "Starting %d chimeric slot branch layer(s) per slot from the "
+            "identity; the checkpoint has none.",
+            self.branch_layers,
+        )
+
+    def on_after_backward(self) -> None:
+        """Hold everything but the slot branches for the first steps."""
+        # Without branches there is nothing left to train while the base
+        # is held, so the setting means nothing there.
+        if (
+            not self.branch_layers
+            or self.trainer.global_step >= self.freeze_base_steps
+        ):
+            return
+        for name, param in self.named_parameters():
+            if not name.startswith(("decoder.branch_a.", "decoder.branch_b.")):
+                # Both optimizers skip a parameter with no gradient, weight
+                # decay and momentum included.
+                param.grad = None
 
     def _log_history(self) -> None:
         """

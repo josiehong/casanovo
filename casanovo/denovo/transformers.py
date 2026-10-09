@@ -12,6 +12,100 @@ from depthcharge.transformers import (
 )
 
 
+class CrossSlotDecoderLayer(torch.nn.Module):
+    """
+    One layer of a chimeric slot's own branch, reading the other slot.
+
+    A decoder layer with one more attention block: after attending to its
+    own frames, the slot attends to the other slot's frames. The two
+    slots' CTC alignments are independent, so frame t of one says nothing
+    about frame t of the other; attention lets each frame find the
+    positions it needs instead of pairing them by index.
+
+    The blocks are run one at a time by ``PeptideDecoder._run_branches``,
+    which steps the two branches in lock step so that each reads the
+    other's state from the same depth.
+
+    The layer is pre-norm with every block's output projection at zero,
+    so a new layer passes its input through unchanged and stacking it on
+    a trained decoder starts from that decoder's predictions. The trained
+    layers are post-norm, but a post-norm layer cannot start as the
+    identity: it renormalises its input, undoing the scale and shift the
+    layer below learned.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_head: int,
+        dim_feedforward: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+
+        def attention():
+            return torch.nn.MultiheadAttention(
+                d_model, n_head, dropout=dropout, batch_first=True
+            )
+
+        self.self_attn = attention()
+        self.cross_slot_attn = attention()
+        self.spectrum_attn = attention()
+        self.linear1 = torch.nn.Linear(d_model, dim_feedforward)
+        self.linear2 = torch.nn.Linear(dim_feedforward, d_model)
+        self.norm_self = torch.nn.LayerNorm(d_model)
+        self.norm_slot = torch.nn.LayerNorm(d_model)
+        self.norm_spectrum = torch.nn.LayerNorm(d_model)
+        self.norm_ff = torch.nn.LayerNorm(d_model)
+        self.dropout = torch.nn.Dropout(dropout)
+
+        for out in (
+            self.self_attn.out_proj,
+            self.cross_slot_attn.out_proj,
+            self.spectrum_attn.out_proj,
+            self.linear2,
+        ):
+            torch.nn.init.zeros_(out.weight)
+            torch.nn.init.zeros_(out.bias)
+
+    def attend_self(self, x: torch.Tensor) -> torch.Tensor:
+        """Attend to this slot's own frames."""
+        h = self.norm_self(x)
+        return x + self.dropout(self.self_attn(h, h, h, need_weights=False)[0])
+
+    def attend_slot(self, x: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
+        """Attend to the other slot's frames."""
+        h = self.norm_slot(x)
+        kv = self.norm_slot(other)
+        return x + self.dropout(
+            self.cross_slot_attn(h, kv, kv, need_weights=False)[0]
+        )
+
+    def attend_spectrum(
+        self,
+        x: torch.Tensor,
+        memory: torch.Tensor,
+        memory_key_padding_mask: torch.Tensor | None,
+        memory_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Attend to the spectrum, then apply the feedforward block."""
+        h = self.norm_spectrum(x)
+        x = x + self.dropout(
+            self.spectrum_attn(
+                h,
+                memory,
+                memory,
+                key_padding_mask=memory_key_padding_mask,
+                attn_mask=memory_mask,
+                need_weights=False,
+            )[0]
+        )
+        h = self.norm_ff(x)
+        return x + self.dropout(
+            self.linear2(self.dropout(torch.relu(self.linear1(h))))
+        )
+
+
 class PeptideDecoder(AnalyteTransformerDecoder):
     """
     A transformer decoder for peptide sequences.
@@ -43,6 +137,15 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         Required only if ``n_tokens`` was provided as an ``int``.
     max_charge : int, optional
         The maximum charge state for peptide sequences.
+    inter_ctc_layers : Sequence[int], optional
+        The layers whose hidden states are also scored, for intermediate
+        CTC.
+    branch_layers : int, optional
+        Chimeric only: how many ``CrossSlotDecoderLayer`` to stack per
+        slot after the shared layers. Zero keeps the plain decoder.
+    slot_split : int or None, optional
+        Chimeric only: the position where slot B's frames begin, counting
+        the precursor token. Required when ``branch_layers`` is set.
     """
 
     def __init__(
@@ -57,6 +160,8 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         padding_int: int | None = None,
         max_charge: int = 4,
         inter_ctc_layers: Sequence[int] = (),
+        branch_layers: int = 0,
+        slot_split: int | None = None,
     ) -> None:
         """Initialize a PeptideDecoder."""
 
@@ -103,6 +208,61 @@ class PeptideDecoder(AnalyteTransformerDecoder):
                 f"Scoring {list(self.inter_ctc_layers)}.",
                 stacklevel=2,
             )
+
+        # Chimeric slot branches: after the shared layers, each slot gets
+        # its own layers, and each of those reads the other slot's frames.
+        # The shared layers already let every frame attend to every other,
+        # but with one set of weights for both slots; the branches give
+        # each slot weights of its own, and a block whose only input is
+        # the other slot.
+        if branch_layers and slot_split is None:
+            raise ValueError("branch_layers needs the slot_split position")
+        self.slot_split = slot_split
+
+        def branch():
+            return torch.nn.ModuleList(
+                CrossSlotDecoderLayer(d_model, n_head, dim_feedforward, dropout)
+                for _ in range(branch_layers)
+            )
+
+        self.branch_a = branch()
+        self.branch_b = branch()
+
+    def _run_branches(
+        self,
+        encoded: torch.Tensor,
+        memory: torch.Tensor,
+        memory_key_padding_mask: torch.Tensor | None,
+        memory_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """
+        Run the slot branches over the shared layers' output.
+
+        Slot A is the precursor token plus its own frames. Slot B gets a
+        copy of the precursor token, so both branches see the precursor
+        through self-attention as the shared layers do; the copy's output
+        is dropped. The branches step together: both attend to themselves,
+        then each attends to the other's state from that same point, so
+        neither reads a state the other has already updated.
+
+        Returns the frames in the shared layers' layout, slot A then slot
+        B, so everything downstream splits them as before.
+        """
+        if not self.branch_a:
+            return encoded
+
+        a = encoded[:, : self.slot_split]
+        b = torch.cat([encoded[:, :1], encoded[:, self.slot_split :]], dim=1)
+        for layer_a, layer_b in zip(self.branch_a, self.branch_b):
+            a, b = layer_a.attend_self(a), layer_b.attend_self(b)
+            a, b = layer_a.attend_slot(a, b), layer_b.attend_slot(b, a)
+            a = layer_a.attend_spectrum(
+                a, memory, memory_key_padding_mask, memory_mask
+            )
+            b = layer_b.attend_spectrum(
+                b, memory, memory_key_padding_mask, memory_mask
+            )
+        return torch.cat([a, b[:, 1:]], dim=1)
 
     def forward_with_intermediates(
         self,
@@ -156,6 +316,9 @@ class PeptideDecoder(AnalyteTransformerDecoder):
 
         if self.transformer_decoder.norm is not None:
             encoded = self.transformer_decoder.norm(encoded)
+        encoded = self._run_branches(
+            encoded, memory, memory_key_padding_mask, memory_mask
+        )
         return self.final(encoded), intermediates
 
     def global_token_hook(
@@ -246,6 +409,11 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         when the tokens are real sequences padded to a common length.
         """
         encoded, full_mask = self._prepare_frames(tokens, *args, **kwargs)
+        if tgt_key_padding_mask is not None and self.branch_a:
+            raise ValueError(
+                "The chimeric slot branches decode de novo frames and "
+                "cannot score padded sequences"
+            )
         if tgt_key_padding_mask is not None:
             # Position 0 holds the precursor token, never padding.
             tgt_key_padding_mask = torch.cat(
@@ -260,13 +428,16 @@ class PeptideDecoder(AnalyteTransformerDecoder):
                 dim=1,
             )
 
-        return self.transformer_decoder(
+        encoded = self.transformer_decoder(
             tgt=encoded,
             memory=memory,
             tgt_mask=full_mask if tgt_mask is None else tgt_mask,
             tgt_key_padding_mask=tgt_key_padding_mask,
             memory_key_padding_mask=memory_key_padding_mask,
             memory_mask=memory_mask,
+        )
+        return self._run_branches(
+            encoded, memory, memory_key_padding_mask, memory_mask
         )
 
 

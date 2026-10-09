@@ -33,7 +33,9 @@ _config_optional = frozenset(
     {
         "charge_range",
         "chimera",
+        "chimera_branch_layers",
         "chimera_curriculum",
+        "chimera_freeze_base_steps",
         "decoder_frames",
         "isolation_window_offset",
         "isolation_window_width",
@@ -79,6 +81,8 @@ class Config:
         decoder_frames=int,
         chimera=bool,
         chimera_curriculum=int,
+        chimera_branch_layers=int,
+        chimera_freeze_base_steps=int,
         predict_batch_size=int,
         top_match=int,
         accelerator=str,

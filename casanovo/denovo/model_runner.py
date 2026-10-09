@@ -42,6 +42,7 @@ _TRAINING_HPARAMS = (
     "muon_momentum",
     "inter_ctc_layers",
     "inter_ctc_weight",
+    "chimera_freeze_base_steps",
     "train_label_smoothing",
 )
 
@@ -492,6 +493,7 @@ class ModelRunner:
             max_peptide_len=self.config.max_peptide_len,
             decoder_frames=self.config.decoder_frames,
             chimera=self.config.chimera,
+            chimera_branch_layers=self.config.chimera_branch_layers,
             top_match=self.config.top_match,
             n_beams=self.config.n_beams,
             n_log=self.config.n_log,
@@ -509,6 +511,7 @@ class ModelRunner:
             muon_momentum=self.config.muon_momentum,
             inter_ctc_layers=self.config.inter_ctc_layers,
             inter_ctc_weight=self.config.inter_ctc_weight,
+            chimera_freeze_base_steps=self.config.chimera_freeze_base_steps,
             train_label_smoothing=self.config.train_label_smoothing,
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
@@ -538,10 +541,19 @@ class ModelRunner:
             muon_momentum=self.config.muon_momentum,
             inter_ctc_layers=self.config.inter_ctc_layers,
             inter_ctc_weight=self.config.inter_ctc_weight,
+            chimera_freeze_base_steps=self.config.chimera_freeze_base_steps,
             train_label_smoothing=self.config.train_label_smoothing,
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
         )
+        # Slot branches can be added to a checkpoint trained without them,
+        # since they start as the identity, but not taken away from one
+        # trained with them. So the config adds branches when it asks for
+        # some and otherwise leaves the checkpoint's own.
+        if self.config.chimera_branch_layers:
+            loaded_model_params["chimera_branch_layers"] = (
+                self.config.chimera_branch_layers
+            )
 
         # Resuming a run means continuing its optimization as it was: the
         # training hyperparameters come from the checkpoint rather than the

@@ -558,8 +558,9 @@ def test_build_psm_returns_none_when_nothing_decoded():
     assert model._build_psm([], [], 2, ("file", "1"), 500.0) is None
 
 
+@pytest.mark.parametrize("branch_layers", [0, 1])
 def test_chimeric_data_and_prediction(
-    tmp_path, mgf_chimera, tiny_config_chimera
+    tmp_path, mgf_chimera, tiny_config_chimera, branch_layers
 ):
     """The whole chimeric path, from annotation file to PSMs.
 
@@ -574,6 +575,7 @@ def test_chimeric_data_and_prediction(
     config.dim_model = 32
     config.dim_feedforward = 32
     config.lance_dir = str(tmp_path / "lance")
+    config.chimera_branch_layers = branch_layers
 
     runner = ModelRunner(config=config, output_dir=tmp_path)
     runner.initialize_trainer(train=True)
@@ -1018,3 +1020,166 @@ def test_the_mass_search_needs_a_reversed_tokenizer(caplog):
     with caplog.at_level("WARNING"):
         assert model._pmc_decode(logits, 500.0) is None
     assert "reversed tokenizer" not in caplog.text
+
+
+def _branched_batch(model, n_spectra=2):
+    """A chimeric training batch: real peaks and two targets each."""
+    batch = _spectrum_batch(n_spectra)
+    batch["seq"] = model.tokenizer.tokenize(
+        ["PEPTIDEK", "LLGGSSAAR"][:n_spectra], add_stop=True
+    )
+    batch["seq_2"] = model.tokenizer.tokenize(
+        ["AAAAAAK", "PEPTIDEK"][:n_spectra], add_stop=True
+    )
+    return batch
+
+
+def _branch_input(model, n_spectra=2):
+    """Shared-layer output and spectrum memory to run the branches on."""
+    torch.manual_seed(1)
+    d_model = model.decoder.final.in_features
+    encoded = torch.randn(n_spectra, model.n_decoder_frames + 1, d_model)
+    memory = torch.randn(n_spectra, 5, d_model)
+    return encoded, memory
+
+
+def _set_out_proj(model, block, seed=2):
+    """Give one block of every branch layer a non-zero output."""
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        for branch in (model.decoder.branch_a, model.decoder.branch_b):
+            for layer in branch:
+                getattr(layer, block).out_proj.weight.normal_()
+
+
+def test_branches_start_as_identity():
+    """A checkpoint without branches predicts the same with them added.
+
+    Every block of a new branch layer writes into a zeroed output
+    projection and the layers are pre-norm, so each one passes its input
+    through. That is what lets the branches be stacked on a trained
+    chimeric checkpoint and fine-tuned from its predictions.
+    """
+    plain = _model(n_layers=2, inter_ctc_layers=(1,)).eval()
+    branched = _model(
+        n_layers=2, inter_ctc_layers=(1,), chimera_branch_layers=2
+    ).eval()
+
+    checkpoint = {"state_dict": dict(plain.state_dict())}
+    branched.on_load_checkpoint(checkpoint)
+    # strict=True is what Lightning's load_from_checkpoint uses.
+    branched.load_state_dict(checkpoint["state_dict"], strict=True)
+
+    batch = _spectrum_batch()
+    with torch.no_grad():
+        want, _, want_inter = plain._forward_step(
+            batch, return_intermediates=True
+        )
+        got, _, got_inter = branched._forward_step(
+            batch, return_intermediates=True
+        )
+    assert got.shape == want.shape
+    assert torch.allclose(got, want, atol=1e-6)
+    assert len(got_inter) == len(want_inter) == 1
+    assert torch.allclose(got_inter[0], want_inter[0])
+
+
+def test_branches_meet_only_through_cross_slot_attention():
+    """Each slot's branch reads the other slot, and nothing else does.
+
+    With the cross-slot block at zero the two branches are independent:
+    changing slot A's frames leaves slot B's output alone. Once that block
+    has weight, each slot's output follows the other's frames.
+    """
+    model = _model(chimera_branch_layers=2).eval()
+    split = model.chimera_split
+    encoded, memory = _branch_input(model)
+    # The other blocks are live, so the independence is not trivial.
+    for block in ("self_attn", "spectrum_attn"):
+        _set_out_proj(model, block)
+
+    def run(frames):
+        with torch.no_grad():
+            return model.decoder._run_branches(frames, memory, None, None)
+
+    # Noise rather than a constant: layer norm removes a constant shift
+    # before the other slot reads it.
+    noise = torch.randn_like(encoded)
+    moved_a = encoded.clone()
+    moved_a[:, 1:split] += noise[:, 1:split]
+    moved_b = encoded.clone()
+    moved_b[:, split:] += noise[:, split:]
+
+    base = run(encoded)
+    assert torch.equal(run(moved_a)[:, split:], base[:, split:])
+    assert torch.equal(run(moved_b)[:, 1:split], base[:, 1:split])
+
+    _set_out_proj(model, "cross_slot_attn")
+    base = run(encoded)
+    assert not torch.allclose(run(moved_a)[:, split:], base[:, split:])
+    assert not torch.allclose(run(moved_b)[:, 1:split], base[:, 1:split])
+
+
+def test_branches_are_symmetric():
+    """With the same weights in both branches, swapping the slots swaps
+    the outputs.
+
+    Both branches step together and read each other's state from the same
+    point, so neither slot sees more of the other than it shows.
+    """
+    model = _model(chimera_branch_layers=2).eval()
+    for block in ("self_attn", "cross_slot_attn", "spectrum_attn"):
+        _set_out_proj(model, block)
+    model.decoder.branch_b.load_state_dict(model.decoder.branch_a.state_dict())
+
+    split = model.chimera_split
+    encoded, memory = _branch_input(model)
+    # Slot A has the precursor position as well, so equal-length slots
+    # swap cleanly.
+    assert split - 1 == encoded.shape[1] - split
+    swapped = torch.cat(
+        [encoded[:, :1], encoded[:, split:], encoded[:, 1:split]], dim=1
+    )
+    with torch.no_grad():
+        out = model.decoder._run_branches(encoded, memory, None, None)
+        out_swapped = model.decoder._run_branches(swapped, memory, None, None)
+
+    assert torch.allclose(out_swapped[:, 1:split], out[:, split:], atol=1e-6)
+    assert torch.allclose(out_swapped[:, split:], out[:, 1:split], atol=1e-6)
+
+
+@pytest.mark.parametrize("freeze_steps", [0, 1])
+def test_branches_train_and_the_base_can_be_held(freeze_steps):
+    """The cross-slot block gets gradient from the chimeric loss, and while
+    the base is held only the branches do."""
+    model = _model(
+        chimera_branch_layers=1, chimera_freeze_base_steps=freeze_steps
+    )
+    model._trainer = type("Trainer", (), {"global_step": 0})()
+    batch = _branched_batch(model)
+
+    pred, _, intermediates = model._forward_step(
+        batch, return_intermediates=True
+    )
+    loss, _, _ = model._chimera_loss(pred, intermediates, batch)
+    loss.backward()
+    model.on_after_backward()
+
+    cross = model.decoder.branch_a[0].cross_slot_attn.out_proj.weight
+    assert cross.grad is not None and cross.grad.abs().sum() > 0
+    base = model.decoder.final.weight
+    if freeze_steps:
+        assert base.grad is None
+        assert all(
+            p.grad is None
+            for name, p in model.named_parameters()
+            if not name.startswith("decoder.branch_")
+        )
+    else:
+        assert base.grad is not None
+
+
+def test_branches_need_chimera_mode():
+    """Slot branches have no slots to split outside chimeric mode."""
+    with pytest.raises(ValueError, match="chimera"):
+        _model(chimera=False, chimera_branch_layers=1)

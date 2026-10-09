@@ -2010,12 +2010,12 @@ def test_pmc_decode_charge_range():
     # Allowing 2-6 recovers it, and reports the charge it matched under
     # rather than the annotated one.
     model.charge_range = (2, 6)
-    tokens, confs, _, charge = model._pmc_decode(
+    decoded = model._pmc_decode(
         logits, wrong_mass, precursor_mz, annotated_charge
     )
-    assert tokens == [aa_k, aa_a, aa_e]
-    assert len(confs) == len(tokens)
-    assert charge == true_charge
+    assert decoded.tokens == [aa_k, aa_a, aa_e]
+    assert len(decoded.scores) == len(decoded.tokens)
+    assert decoded.charge == true_charge
 
     # A range that excludes the true charge does not.
     model.charge_range = (4, 6)

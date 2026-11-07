@@ -27,7 +27,7 @@ min_peptide_len: 6
 # floor for decoder_frames.
 max_peptide_len: 100
 # CTC frames the decoder emits: a compute budget, not a length limit. Must
-# cover a peptide's length plus one frame per repeated residue.
+# cover the longest peptide; one frame per residue is enough.
 decoder_frames: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024

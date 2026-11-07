@@ -5,6 +5,7 @@ import functools
 import hashlib
 import heapq
 import io
+import itertools
 import logging
 import math
 import os
@@ -2169,9 +2170,9 @@ def test_pmc_decode_emits_one_stop():
     It carries no mass, so pinning it to the zero-mass bin left that bin
     still satisfying the pin: a blank could return there and emit
     another, counting its log-probability twice in a path score that
-    reports only one stop. A continuous run is a single CTC emission, so
-    the second one needs a blank-dominant frame between two
-    stop-dominant ones.
+    reports only one stop. The blank frame between the two stop frames
+    is incidental: without a collapse rule, two adjacent stop frames
+    would be two emissions as well.
     """
     model = _pmc_model()
     idx = model.tokenizer.index
@@ -2218,6 +2219,163 @@ def test_pmc_decode_emits_one_stop():
     targets = valid[row].nonzero().flatten().tolist()
     assert targets == [zero_bin + 1]
     assert int(src_bins[row, zero_bin + 1]) == zero_bin
+
+
+def test_blank_only_ctc_loss_sums_every_blank_placement():
+    """The loss marginalizes over blank placements, and nothing else.
+
+    Standard CTC also merges a run of one symbol into one emission, so a
+    repeated residue needs a blank between its two frames. Here the same
+    residue on adjacent frames is two emissions: a repeat costs nothing,
+    and a target fits whenever it is no longer than the frames.
+    """
+    torch.manual_seed(0)
+    n_frames, vocab, blank = 4, 5, 4
+    loss_fn = denovo.model.BlankOnlyCTCLoss(blank=blank)
+    logits = torch.randn(n_frames, 1, vocab, requires_grad=True)
+    log_probs = logits.log_softmax(-1)
+    target, length = torch.tensor([[2, 2]]), torch.tensor([2])
+
+    # Every path is the target with blanks on the other frames.
+    paths = []
+    for frames in itertools.combinations(range(n_frames), 2):
+        path = [2 if t in frames else blank for t in range(n_frames)]
+        paths.append(sum(log_probs[t, 0, c] for t, c in enumerate(path)))
+    expected = -torch.logsumexp(torch.stack(paths), 0) / 2
+    loss = loss_fn(log_probs, target, length)
+    assert torch.isclose(loss, expected)
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+
+    # Standard CTC needs a blank between the two 2s: fewer paths, more loss.
+    ctc = torch.nn.CTCLoss(blank=blank)(
+        log_probs.detach(), target, torch.tensor([n_frames]), length
+    )
+    assert ctc > loss
+
+    # A target as long as the frames has one path, the target itself.
+    full = torch.tensor([[1, 2, 2, 3]])
+    one_path = -log_probs[torch.arange(n_frames), 0, full[0]].sum() / 4
+    assert torch.isclose(loss_fn(log_probs, full, torch.tensor([4])), one_path)
+    # Longer than the frames: no path, so zero loss, as zero_infinity does.
+    too_long = torch.tensor([[1, 2, 2, 3, 1]])
+    assert loss_fn(log_probs, too_long, torch.tensor([5])) == 0
+
+    # A batch of padded targets scores each as it would alone.
+    batch_probs = log_probs.detach().expand(-1, 2, -1)
+    batch = torch.tensor([[2, 2, 0, 0], [1, 2, 2, 3]])
+    each = loss_fn(batch_probs, batch, torch.tensor([2, 4]), reduction="none")
+    assert torch.allclose(each, torch.stack([expected, one_path]).detach())
+    assert torch.isclose(
+        loss_fn(batch_probs, batch, torch.tensor([2, 4])), each.mean()
+    )
+
+
+def test_ctc_decode_keeps_adjacent_repeats():
+    """The same residue on two adjacent frames is two residues."""
+    model = _pmc_model()
+    idx = model.tokenizer.index
+    aa_a, aa_k = idx["A"], idx["K"]
+
+    logits = torch.full((1, 5, model.vocab_size), -10.0)
+    logits[0, 0, aa_k] = 5.0
+    logits[0, 1, aa_a] = 5.0
+    logits[0, 2, aa_a] = 4.0
+    logits[0, 3:, model.blank_token] = 5.0
+
+    (seq,), (conf,), _ = model._ctc_decode(logits)
+    assert seq == [aa_k, aa_a, aa_a]
+    # Each residue is as confident as its own frame.
+    probs = torch.softmax(logits[0], dim=-1)
+    assert conf == pytest.approx(
+        [probs[0, aa_k].item(), probs[1, aa_a].item(), probs[2, aa_a].item()]
+    )
+
+
+def test_pmc_decode_adjacent_repeat():
+    """PMC may emit the same residue on two adjacent frames.
+
+    The standard CTC lattice could not reach this precursor from these
+    frames: the second A would have to follow a blank.
+    """
+    model = _pmc_model()
+    idx = model.tokenizer.index
+    aa_k, aa_g, aa_a = idx["K"], idx["G"], idx["A"]
+
+    logits = torch.full((4, model.vocab_size), -10.0)
+    logits[0, aa_k] = 5.0
+    logits[1, aa_g] = 5.0
+    logits[1, aa_a] = 4.9
+    logits[2, aa_a] = 5.0
+    logits[3, model.blank_token] = 5.0
+    masses = model.token_masses
+    precursor_mass = (
+        masses[aa_k] + 2 * masses[aa_a]
+    ).item() + denovo.model.H2O_MASS
+
+    greedy = model._ctc_decode(logits.unsqueeze(0))[0][0]
+    assert greedy == [aa_k, aa_g, aa_a]
+    assert not model._fits_precursor_mass(greedy, precursor_mass)
+
+    tokens, confs, _ = model._pmc_decode(logits, precursor_mass)
+    assert tokens == [aa_k, aa_a, aa_a]
+    assert len(confs) == len(tokens)
+    assert model._fits_precursor_mass(tokens, precursor_mass)
+
+
+def test_pmc_decode_matches_exhaustive_search():
+    """PMC returns the best mass-matching path, checked by enumeration.
+
+    Six frames over four residues and the blank: every path is listed,
+    its peptide is its non-blank frames in order, and the best one whose
+    mass fits the precursor must be what the dynamic program returns.
+    Random logits, several precursors, so the search is exercised on
+    paths with and without adjacent repeats.
+    """
+    model = _pmc_model()
+    idx = model.tokenizer.index
+    residues = [idx[a] for a in ("K", "A", "G", "E")]
+    blank = model.blank_token
+    masses = model.token_masses
+    n_frames = 6
+    floor = float(np.log(denovo.model.PMC_MIN_EMIT_PROB))
+
+    rng = torch.Generator().manual_seed(7)
+    checked = 0
+    for trial in range(12):
+        logits = torch.full((n_frames, model.vocab_size), -20.0)
+        logits[:, residues + [blank]] = 3 * torch.randn(
+            n_frames, len(residues) + 1, generator=rng
+        )
+        log_probs = logits.log_softmax(-1)
+        best = {}
+        for path in itertools.product(residues + [blank], repeat=n_frames):
+            # The search skips a token at a frame below the floor, so the
+            # reference does too.
+            if any(log_probs[t, c] <= floor for t, c in enumerate(path)):
+                continue
+            score = sum(log_probs[t, c].item() for t, c in enumerate(path))
+            peptide = tuple(c for c in path if c != blank)
+            if peptide and score > best.get(peptide, -np.inf):
+                best[peptide] = score
+        # Precursors: the masses of a few random peptides among the paths.
+        peptides = sorted(best)
+        for k in torch.randperm(len(peptides), generator=rng)[:3].tolist():
+            target = peptides[k]
+            precursor_mass = (
+                sum(masses[c].item() for c in target) + denovo.model.H2O_MASS
+            )
+            fitting = [
+                (score, pep)
+                for pep, score in best.items()
+                if model._fits_precursor_mass(list(pep), precursor_mass)
+            ]
+            expected_score, expected = max(fitting)
+            tokens, confs, _ = model._pmc_decode(logits, precursor_mass)
+            assert tuple(tokens) == expected, (trial, target)
+            assert len(confs) == len(tokens)
+            checked += 1
+    assert checked == 36
 
 
 def test_pmc_decode_near_miss_does_not_shadow_a_match():

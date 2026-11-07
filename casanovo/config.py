@@ -155,9 +155,9 @@ class Config:
         for key, val in self._config_types.items():
             self.validate_param(key, val)
 
-        # CTC needs a frame per residue, so the budget has to cover the
-        # longest peptide considered. Repeats need one more each, which
-        # only the data knows; training warns about those.
+        # The loss needs a frame per residue, so the budget has to cover
+        # the longest peptide considered; training warns about any longer
+        # one in the data.
         if self._params["decoder_frames"] < self._params["max_peptide_len"]:
             raise ValueError(
                 f"decoder_frames ({self._params['decoder_frames']}) is below "

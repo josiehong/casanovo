@@ -46,6 +46,97 @@ PMC_MAX_POINTER_BYTES = 1_000_000_000
 PMC_MIN_EMIT_PROB = 1e-4
 
 
+class BlankOnlyCTCLoss(torch.nn.Module):
+    """
+    CTC loss without the repeat-collapse rule.
+
+    A path is the target with blanks inserted anywhere: each frame emits
+    a blank or exactly one target token, in order, and the same token on
+    two adjacent frames is two emissions. Standard CTC also merges a run
+    of one symbol into a single emission, which suits speech, where a
+    label spans the frames of its acoustic segment, and which then needs
+    a blank between genuine repeats. These frames have no such tie to
+    the input, and peptides repeat residues often, so the merge rule
+    only adds a constraint the model has to learn. Without it, a target
+    is feasible whenever it is no longer than the frames, and the
+    decoding rule is to drop the blanks.
+
+    The loss is the negative log of the summed probability of every
+    path, as in CTC, by the forward algorithm with two transitions:
+    stay on a blank, or advance by one target token. Reduction follows
+    ``torch.nn.CTCLoss`` with ``reduction="mean"`` and
+    ``zero_infinity=True``: each loss is divided by its target length
+    and averaged over the batch, and a target longer than the frames,
+    which no path can produce, contributes zero.
+
+    Parameters
+    ----------
+    blank : int
+        The index of the blank class.
+    """
+
+    def __init__(self, blank: int):
+        super().__init__()
+        self.blank = blank
+
+    def forward(
+        self,
+        log_probs: torch.Tensor,
+        targets: torch.Tensor,
+        target_lengths: torch.Tensor,
+        reduction: str = "mean",
+    ) -> torch.Tensor:
+        """
+        Compute the loss.
+
+        Parameters
+        ----------
+        log_probs : torch.Tensor of shape (n_frames, batch, n_tokens)
+            Log-probabilities of every class at every frame.
+        targets : torch.Tensor of shape (batch, max_length)
+            The target tokens, right-padded with any token index.
+        target_lengths : torch.Tensor of shape (batch,)
+            The length of each target.
+        reduction : str
+            ``"mean"`` averages the length-normalized losses over the
+            batch; ``"none"`` returns them, one per target.
+
+        Returns
+        -------
+        torch.Tensor
+            The loss, a scalar or one value per target.
+        """
+        n_frames, batch, _ = log_probs.shape
+        max_length = targets.shape[1]
+        log_probs = log_probs.float()
+        # A finite stand-in for log 0: logaddexp of two -inf has no
+        # gradient, and states no path reaches are never read anyway.
+        unreached = torch.finfo(torch.float32).min / 2
+        lp_blank = log_probs[:, :, self.blank]  # (T, B)
+        lp_token = log_probs.gather(
+            2, targets.unsqueeze(0).expand(n_frames, batch, max_length)
+        )  # (T, B, S): the target's own token at each frame
+        # alpha[b, l]: log-probability of the paths over the frames so
+        # far that emitted exactly the first l tokens of target b.
+        alpha = log_probs.new_full((batch, max_length + 1), unreached)
+        alpha[:, 0] = 0.0
+        for t in range(n_frames):
+            stay = alpha + lp_blank[t].unsqueeze(1)
+            advance = alpha[:, :-1] + lp_token[t]
+            alpha = torch.cat(
+                [stay[:, :1], torch.logaddexp(stay[:, 1:], advance)], dim=1
+            )
+        log_likelihood = alpha.gather(1, target_lengths.unsqueeze(1))
+        losses = -log_likelihood.squeeze(1) / target_lengths.clamp(min=1)
+        # zero_infinity: no path produces a target longer than the frames.
+        losses = losses.masked_fill(target_lengths > n_frames, 0.0)
+        if reduction == "none":
+            return losses
+        if reduction == "mean":
+            return losses.mean()
+        raise ValueError(f"Unknown reduction '{reduction}'")
+
+
 class Spec2Pep(pl.LightningModule):
     """
     A Transformer model for de novo peptide sequencing.
@@ -73,10 +164,9 @@ class Spec2Pep(pl.LightningModule):
         projected up to ``dim_model`` using a linear layer, then summed
         with the m/z encoding for each peak.
     decoder_frames : int
-        How many frames the decoder emits, which CTC aligns to the
-        shorter peptide. It has to exceed the longest peptide plus one
-        frame per repeated residue, and self-attention grows with its
-        square.
+        How many frames the decoder emits, which the loss aligns to the
+        shorter peptide. It has to cover the longest peptide, and
+        self-attention grows with its square.
     residues : str | Dict[str, float]
         The amino acid dictionary and their masses. By default
         ("canonical") this is only the 20 canonical amino acids, with
@@ -206,12 +296,9 @@ class Spec2Pep(pl.LightningModule):
         # nothing, and the auxiliary loss would be skipped without a word.
         self.inter_ctc_layers = self.decoder.inter_ctc_layers
         self.softmax = torch.nn.Softmax(2)
-        self.ctc_loss = torch.nn.CTCLoss(
-            blank=self.blank_token, zero_infinity=True
-        )
+        self.ctc_loss = BlankOnlyCTCLoss(blank=self.blank_token)
         self._ctc_infeasible_warned = False
         self._pmc_size_warned = False
-        self._pmc_vocab_warned = False
         self._pmc_reverse_warned = False
         # Optimizer settings.
         self.warmup_iters = warmup_iters
@@ -432,31 +519,37 @@ class Spec2Pep(pl.LightningModule):
             batch, return_intermediates=True
         )
 
-        log_probs = pred.log_softmax(-1).transpose(0, 1)  # (T, B, V)
-        input_lengths = torch.full(
-            (truth.shape[0],),
-            log_probs.shape[0],
-            dtype=torch.long,
-            device=truth.device,
-        )
         target_lengths = (truth != 0).sum(dim=1)
-        # CTC needs one frame per token plus a blank between repeated
-        # tokens; longer peptides are unalignable and get zero loss
-        # (zero_infinity), so warn that they do not contribute.
-        repeats = ((truth[:, 1:] == truth[:, :-1]) & (truth[:, 1:] != 0)).sum(
-            dim=1
-        )
-        infeasible = target_lengths + repeats > input_lengths
+        # One frame per token, the stop included; a longer peptide has no
+        # path and gets zero loss (zero_infinity), so warn that it does
+        # not contribute.
+        infeasible = target_lengths > pred.shape[1]
         if infeasible.any() and not self._ctc_infeasible_warned:
             self._ctc_infeasible_warned = True
             logger.warning(
-                "%d peptide(s) in this batch need more CTC frames than "
-                "decoder_frames + 1 = %d and will contribute zero loss. "
-                "Increase decoder_frames to include them in training.",
+                "%d peptide(s) in this batch are longer than the "
+                "decoder_frames + 1 = %d frames and will contribute zero "
+                "loss. Increase decoder_frames to include them in training.",
                 infeasible.sum().item(),
                 self.decoder_frames + 1,
             )
-        loss = self.ctc_loss(log_probs, truth, input_lengths, target_lengths)
+        # One forward pass of the loss for the final layer and every
+        # intermediate one, stacked along the batch: the loss is a
+        # frame-by-frame loop, so one call over 5B targets is far cheaper
+        # than five calls over B.
+        n_scored = 1 + len(intermediates)
+        log_probs = (
+            torch.cat([pred, *intermediates], dim=0)
+            .log_softmax(-1)
+            .transpose(0, 1)
+        )  # (T, n_scored * B, V)
+        losses = self.ctc_loss(
+            log_probs,
+            truth.repeat(n_scored, 1),
+            target_lengths.repeat(n_scored),
+            reduction="none",
+        ).view(n_scored, -1)
+        loss = losses[0].mean()
         # The final layer's CTC loss is what gets logged as `*_CTCLoss`, so it
         # stays comparable with runs that predate intermediate CTC and keeps
         # driving best-checkpoint selection. The combined objective below is
@@ -475,17 +568,7 @@ class Spec2Pep(pl.LightningModule):
             # Intermediate CTC: the same objective on each intermediate
             # layer's own prediction, so the layers below the last one are
             # supervised directly rather than only through it.
-            aux = torch.stack(
-                [
-                    self.ctc_loss(
-                        scores.log_softmax(-1).transpose(0, 1),
-                        truth,
-                        input_lengths,
-                        target_lengths,
-                    )
-                    for scores in intermediates
-                ]
-            ).mean()
+            aux = losses[1:].mean()
             loss = (1 - self.inter_ctc_weight) * loss + (
                 self.inter_ctc_weight * aux
             )
@@ -569,14 +652,14 @@ class Spec2Pep(pl.LightningModule):
 
     def _ctc_decode(
         self, logits: torch.Tensor
-    ) -> Tuple[
-        List[List[int]], List[List[float]], List[Optional[float]]
-    ]:
+    ) -> Tuple[List[List[int]], List[List[float]], List[Optional[float]]]:
         """
-        Greedy CTC decoding of frame-level logits.
+        Greedy decoding of frame-level logits.
 
-        Collapse repeated frame predictions, remove blanks, and truncate
-        at the stop token. N-terminal modification tokens are only
+        Take each frame's best token, drop the blanks, and truncate at
+        the stop token. There is no collapse of repeated frames: the
+        loss has no such rule, so the same residue on two adjacent
+        frames is two residues. N-terminal modification tokens are only
         valid at the peptide's N-terminus; elsewhere they are re-decided
         from their frame with all N-terminal tokens masked out, and
         dropped if the re-decision yields a blank or stop token.
@@ -591,8 +674,8 @@ class Spec2Pep(pl.LightningModule):
         sequences : List[List[int]]
             The decoded token indices for each spectrum.
         scores : List[List[float]]
-            The confidence for each decoded token, taken as the maximum
-            probability over the frames merged into that token.
+            The confidence for each decoded token: its probability at
+            the frame that emitted it.
         stop_scores : List[Optional[float]]
             The stop's own confidence, where one was emitted. It is
             scored with the peptide but is not part of it, so it is
@@ -608,17 +691,12 @@ class Spec2Pep(pl.LightningModule):
         for b, (tokens, confs) in enumerate(
             zip(frame_tokens.tolist(), frame_confs.tolist())
         ):
-            seq, conf, frames, prev = [], [], [], self.blank_token
+            seq, conf, frames = [], [], []
             for j, (token, prob) in enumerate(zip(tokens, confs)):
                 if token not in silent:
-                    if token != prev:
-                        seq.append(token)
-                        conf.append(prob)
-                        frames.append(j)
-                    elif prob > conf[-1]:
-                        conf[-1] = prob
-                        frames[-1] = j
-                prev = token
+                    seq.append(token)
+                    conf.append(prob)
+                    frames.append(j)
             # The stop ends the peptide but is scored with it, the way
             # upstream's peptide score counts it, so its confidence is
             # kept aside rather than dropped with the frames after it.
@@ -706,7 +784,7 @@ class Spec2Pep(pl.LightningModule):
         )
 
     def _pmc_grid(
-        self, precursor_mass: float, n_frames: int, vocab: int
+        self, precursor_mass: float, n_frames: int
     ) -> Optional[Tuple[float, int, int, float, List[Tuple[float, float]]]]:
         """
         Size the mass axis the PMC search runs over.
@@ -714,12 +792,13 @@ class Spec2Pep(pl.LightningModule):
         Returns ``(resolution, zero_bin, n_bins, hi_max, accept_windows)``,
         or None when no finite window bounds the search.
         """
-        # Mass discretization. The pointer table is the memory
-        # bottleneck, so pick the finest resolution whose table fits in
-        # PMC_MAX_POINTER_BYTES rather than giving up on mass control
-        # for heavy precursors. The guard widens the mass axis to hold
-        # accumulated rounding, which grows with the resolution and the
-        # number of emissions; acceptance tests the exact mass.
+        # Mass discretization. The pointer table, one int16 per frame and
+        # bin, is the memory bottleneck, so pick the finest resolution
+        # whose table fits in PMC_MAX_POINTER_BYTES rather than giving up
+        # on mass control for heavy precursors. The guard widens the mass
+        # axis to hold accumulated rounding, which grows with the
+        # resolution and the number of emissions; acceptance tests the
+        # exact mass.
         base = self._residue_mass_windows(precursor_mass, PMC_MASS_GUARD)
         hi_base = max(hi for _, hi in base)
         if hi_base <= 0:
@@ -732,7 +811,7 @@ class Spec2Pep(pl.LightningModule):
         # non-empty one already "fits" and predict_step skips the search.
         if not np.isfinite(hi_base):
             return None
-        max_bins = max(4, PMC_MAX_POINTER_BYTES // (n_frames * vocab))
+        max_bins = max(4, PMC_MAX_POINTER_BYTES // (n_frames * 2))
         resolution = max(PMC_RESOLUTION, hi_base / (max_bins - 2))
         guard = max(PMC_MASS_GUARD, float(np.sqrt(n_frames)) * resolution)
         axis_windows = self._residue_mass_windows(precursor_mass, guard)
@@ -786,7 +865,7 @@ class Spec2Pep(pl.LightningModule):
         the mass axis.
         """
         # Emittable tokens and their discretized masses. Only padding and
-        # the blank never emit; the blank stays traversable, as CTC needs.
+        # the blank never emit; the blank is the frame that emits nothing.
         excluded = {0, self.blank_token}
         # Pinned tokens may only be emitted at one point on the mass
         # axis, which is what lets a token of zero or negative mass in at
@@ -883,18 +962,17 @@ class Spec2Pep(pl.LightningModule):
         """
         Precise mass control (PMC) decoding for a single spectrum.
 
-        Knapsack-like dynamic programming over the CTC lattice (after
-        PrimeNovo): find the highest-probability CTC path whose
-        collapsed peptide's total residue mass matches the precursor
-        mass within tolerance, considering all allowed isotope errors.
+        Knapsack-like dynamic programming over the frame lattice (after
+        PrimeNovo): find the highest-probability path whose emitted
+        peptide's total residue mass matches the precursor mass within
+        tolerance, considering all allowed isotope errors.
 
-        The DP state is (discretized emitted mass, last path symbol);
-        the last symbol is needed to apply the CTC collapse rules
-        (a repeated symbol without an intervening blank does not emit).
-        Each state also carries the exact residue mass of its best path,
-        and the readout tests that rather than the bin, so rounding
-        cannot make the search commit to a path the final mass check
-        rejects (as in PrimeNovo's `mass_con.py`).
+        The DP state is the discretized emitted mass. Every frame emits
+        a blank or one token, with no collapse of repeats, so the last
+        symbol need not be tracked. Each state carries the exact residue
+        mass of its best path, and the readout tests that rather than
+        the bin, so rounding cannot make the search commit to a path the
+        final mass check rejects (as in PrimeNovo's `mass_con.py`).
 
         Padding is excluded from the search, as is any residue of zero
         or negative mass that is not pinned (it could repeat without
@@ -911,9 +989,7 @@ class Spec2Pep(pl.LightningModule):
         can follow; the readout tests the exact mass, not the bin, so
         the offset costs only a bin of headroom. As an
         approximation for speed, a token takes part in a
-        frame only where its probability exceeds ``PMC_MIN_EMIT_PROB``:
-        it cannot be emitted there, and a run of it cannot span that
-        frame either, since the state is dropped rather than carried.
+        frame only where its probability exceeds ``PMC_MIN_EMIT_PROB``.
         Frames with no such token reduce to a blank-only update, which
         is most of them.
 
@@ -935,8 +1011,7 @@ class Spec2Pep(pl.LightningModule):
             The decoded token indices, their per-token confidences, and
             the stop's confidence if the path emitted one, or None if no
             mass-matching path exists. None also means the search was
-            declined: the DP table would be too large, the vocabulary
-            outgrew the int8 backtracking pointers, or the tokenizer is
+            declined: no finite window bounds it, or the tokenizer is
             not reversed. The caller keeps the greedy peptide either way.
         """
         device = logits.device
@@ -963,7 +1038,7 @@ class Spec2Pep(pl.LightningModule):
         # are flipped back before returning.
         logits = logits.flip(0)
 
-        grid = self._pmc_grid(precursor_mass, n_frames, vocab)
+        grid = self._pmc_grid(precursor_mass, n_frames)
         if grid is None:
             return None
         resolution, zero_bin, n_bins, hi_max, accept_windows = grid
@@ -979,7 +1054,6 @@ class Spec2Pep(pl.LightningModule):
             emit_is_stop,
             deltas,
         ) = alphabet
-        emit_i8 = emit_idx.unsqueeze(1).to(torch.int8)
 
         src_bins, valid = self._pmc_transitions(
             delta_idx, emit_pinned, emit_is_stop, n_bins, zero_bin, device
@@ -988,119 +1062,59 @@ class Spec2Pep(pl.LightningModule):
         log_probs = logits.log_softmax(-1)
         neg_inf = float("-inf")
         blank = self.blank_token
-        # score[m, c]: best log-probability of any path prefix with
-        # discretized emitted mass m and last symbol c.
-        score = torch.full((n_bins, vocab), neg_inf, device=device)
-        score[zero_bin, blank] = 0.0
-        # state_mass[m, c]: the exact residue mass of that same best
-        # prefix, accumulated from the unrounded token masses. NaN marks
-        # a state no path has reached; it compares false against every
-        # window, so an unreachable state can never be read out.
+        # score[m]: best log-probability of any path prefix with
+        # discretized emitted mass m.
+        score = torch.full((n_bins,), neg_inf, device=device)
+        score[zero_bin] = 0.0
+        # state_mass[m]: the exact residue mass of that same best prefix,
+        # accumulated from the unrounded token masses. NaN marks a state
+        # no path has reached; it compares false against every window,
+        # so an unreachable state can never be read out.
         state_mass = torch.full(
-            (n_bins, vocab), float("nan"), dtype=torch.float64, device=device
+            (n_bins,), float("nan"), dtype=torch.float64, device=device
         )
-        state_mass[zero_bin, blank] = 0.0
-        # pointers[t, m, c]: last symbol of the predecessor state; a
-        # pointer equal to c itself encodes a repeat (no new emission).
-        # Kept on the model device; backtracking reads single entries.
-        # int8 holds the symbol index, so the alphabet has to fit in it:
-        # above 127 the cast would wrap and backtracking would follow the
-        # wrong symbols without any error. Nothing checks the residue
-        # dictionary against this bound, so a model trains normally and
-        # only reaches it here. Decline the search rather than raise; the
-        # caller then keeps the greedy peptide, as it does whenever no
-        # mass-matching path exists.
-        if vocab > 127:
-            if not self._pmc_vocab_warned:
-                self._pmc_vocab_warned = True
-                logger.warning(
-                    "Skipping precise mass control: it holds at most 127 "
-                    "tokens, and this vocabulary has %d.",
-                    vocab,
-                )
-            return None
+        state_mass[zero_bin] = 0.0
+        # pointers[t, m]: the token frame t emitted to reach mass m, or
+        # the blank. The predecessor bin follows from the token's mass,
+        # so this is the whole backtracking state. Kept on the model
+        # device; backtracking reads single entries.
         pointers = torch.empty(
-            (n_frames, n_bins, vocab), dtype=torch.int8, device=device
+            (n_frames, n_bins), dtype=torch.int16, device=device
         )
-        # Tokens below PMC_MIN_EMIT_PROB at a frame drop out of that
-        # frame entirely: they cannot be emitted, and an ongoing run of
-        # one cannot continue through it, because the state is left at
-        # -inf rather than carried forward. Frames with no candidate at
-        # all reduce to a blank-only update, which is the usual case and
-        # the reason this is affordable: measured 7 of 101 frames doing
-        # emission work on a typical spectrum, 120 ms against 1,378 ms
-        # with the threshold removed.
+        # Tokens below PMC_MIN_EMIT_PROB at a frame cannot be emitted
+        # there. Frames with no candidate at all reduce to a blank-only
+        # update, which is the usual case and the reason this is
+        # affordable: on a typical spectrum only a handful of frames do
+        # emission work.
         min_lp = float(np.log(PMC_MIN_EMIT_PROB))
         candidates = log_probs[:, emit_idx] > min_lp  # (n_frames, E)
         for t in range(n_frames):
             lp = log_probs[t]
-            sel = candidates[t].nonzero(as_tuple=True)[0]
-            new_score = torch.full_like(score, neg_inf)
+            # A blank emits nothing, so the mass rides along.
+            new_score = score + lp[blank]
             new_ptr = torch.full(
-                (n_bins, vocab), -1, dtype=torch.int8, device=device
+                (n_bins,), blank, dtype=torch.int16, device=device
             )
-            new_mass = torch.full_like(state_mass, float("nan"))
-            if sel.numel() == 0:
-                # Blank-only frame: every state transitions to blank.
-                best, best_arg = score.max(dim=1)
-                new_score[:, blank] = best + lp[blank]
-                new_ptr[:, blank] = best_arg.to(torch.int8)
-                # A blank emits nothing, so the mass rides along.
-                new_mass[:, blank] = state_mass.gather(
-                    1, best_arg.unsqueeze(1)
-                ).squeeze(1)
-                score = new_score
-                state_mass = new_mass
-                pointers[t] = new_ptr
-                continue
-            top2 = score.topk(2, dim=1)
-            best, best_arg = top2.values[:, 0], top2.indices[:, 0]
-            second, second_arg = top2.values[:, 1], top2.indices[:, 1]
-            # The blank column's predecessor mass; the emission columns
-            # read theirs off `emit_arg` below, which already names the
-            # predecessor the score chose.
-            mass_best = state_mass.gather(1, best_arg.unsqueeze(1)).squeeze(1)
-            sel_tokens = emit_idx[sel]
-            # Best predecessor excluding each candidate token itself,
-            # shifted by that token's mass: a new emission of token e at
-            # mass m extends the best path at mass m - delta_e whose
-            # last symbol differs from e.
-            is_self = best_arg.unsqueeze(0) == sel_tokens.unsqueeze(1)
-            excl_val = torch.where(
-                is_self, second.unsqueeze(0), best.unsqueeze(0)
-            )
-            excl_arg = torch.where(
-                is_self, second_arg.unsqueeze(0), best_arg.unsqueeze(0)
-            )
-            emit_val = excl_val.gather(1, src_bins[sel]) + lp[
-                sel_tokens
-            ].unsqueeze(1)
-            emit_val = emit_val.masked_fill(~valid[sel], neg_inf)
-            emit_arg = excl_arg.gather(1, src_bins[sel])
-            # The exact mass follows the same predecessor the score
-            # does, state (src_bins, emit_arg), gaining the unrounded
-            # residue mass rather than its bin.
-            emit_mass = state_mass.view(-1)[
-                src_bins[sel] * vocab + emit_arg
-            ] + emit_exact[sel].unsqueeze(1)
-            # Continue the current run: no new emission.
-            repeat = score[:, sel_tokens].T + lp[sel_tokens].unsqueeze(1)
-            repeat_mass = state_mass[:, sel_tokens].T
-            use_emit = emit_val > repeat
-            emit_score = torch.where(use_emit, emit_val, repeat)
-            emit_state_mass = torch.where(use_emit, emit_mass, repeat_mass)
-            emit_ptr = torch.where(
-                use_emit,
-                emit_arg.to(torch.int8),
-                emit_i8[sel].expand_as(use_emit),
-            )
-            # Blank keeps the mass and may follow any symbol.
-            new_score[:, blank] = best + lp[blank]
-            new_ptr[:, blank] = best_arg.to(torch.int8)
-            new_mass[:, blank] = mass_best
-            new_score[:, sel_tokens] = emit_score.T
-            new_ptr[:, sel_tokens] = emit_ptr.T
-            new_mass[:, sel_tokens] = emit_state_mass.T
+            new_mass = state_mass
+            sel = candidates[t].nonzero(as_tuple=True)[0]
+            if sel.numel() > 0:
+                sel_tokens = emit_idx[sel]
+                # Emitting token e into mass m extends the best path at
+                # mass m - delta_e.
+                emit_val = score[src_bins[sel]] + lp[sel_tokens].unsqueeze(1)
+                emit_val = emit_val.masked_fill(~valid[sel], neg_inf)
+                best_val, best_e = emit_val.max(dim=0)  # (n_bins,)
+                use_emit = best_val > new_score
+                best_src = src_bins[sel].gather(0, best_e.unsqueeze(0))[0]
+                # The exact mass follows the same predecessor the score
+                # does, gaining the unrounded residue mass rather than
+                # its bin.
+                emit_mass = state_mass[best_src] + emit_exact[sel][best_e]
+                new_score = torch.where(use_emit, best_val, new_score)
+                new_ptr = torch.where(
+                    use_emit, sel_tokens[best_e].to(torch.int16), new_ptr
+                )
+                new_mass = torch.where(use_emit, emit_mass, state_mass)
             score = new_score
             state_mass = new_mass
             pointers[t] = new_ptr
@@ -1110,28 +1124,19 @@ class Spec2Pep(pl.LightningModule):
         for lo, hi in accept_windows:
             allowed |= (state_mass >= lo) & (state_mass <= hi)
         score = score.masked_fill(~allowed, neg_inf)
-        best_val, flat_idx = score.flatten().max(dim=0)
+        best_val, best_m = score.max(dim=0)
         if not torch.isfinite(best_val):
             return None
-        m = int(flat_idx.item()) // vocab
-        c = int(flat_idx.item()) % vocab
+        m = int(best_m.item())
 
-        # Backtrack, aggregating each emission's confidence as the
-        # maximum probability over its merged frames.
+        # Backtrack: each emission is confident as its own frame.
         probs = log_probs.exp().cpu()
         emissions = []
-        run_conf = None
         for t in reversed(range(n_frames)):
-            prev = int(pointers[t, m, c])
+            c = int(pointers[t, m])
             if c != blank:
-                prob = probs[t, c].item()
-                run_conf = prob if run_conf is None else max(run_conf, prob)
-                if prev != c:
-                    # Frame t started this emission of c.
-                    emissions.append((c, run_conf))
-                    run_conf = None
-                    m -= deltas[c]
-            c = prev
+                emissions.append((c, probs[t, c].item()))
+                m -= deltas[c]
 
         # Undo the frame flip so the caller still receives the tokens in
         # the tokenizer's own order. The guard above left only the

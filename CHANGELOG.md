@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Increased minimum Python version from 3.8 to 3.10.
 - `decoder_frames` is the CTC frame count, which `max_peptide_len` used to serve alongside its own meaning. Both are now required in the config, and `max_peptide_len` filters only the database search.
 - `isotope_error_range` defaults to `[0, 3]`: precise mass control needs the wider range because precursors are often picked at the +2 or +3 isotope peak.
+- The CTC loss drops the repeat-collapse rule: every frame emits a blank or one token, and the same residue on two adjacent frames is two residues. A peptide no longer needs a blank frame between repeated residues, so `decoder_frames` only has to cover its length, and the precise mass control search tracks the emitted mass alone rather than the mass and the last symbol.
 
 ### Fixed
 

@@ -46,8 +46,10 @@ charge_range: [1, 4]
 # neither mass need be among the candidates built from the recorded m/z. A
 # peptide that lands in no interval, before and after the mass search, keeps
 # its greedy score. Leave empty to hold both peptides to the recorded
-# precursor.
-isolation_window_width:
+# precursor. 4.0 places all but 0.3% of the labelled partners on the
+# training data (2.0 misses 5.7%; three projects isolate wider than 2 m/z).
+# Read during decoding only, so changing it does not invalidate a checkpoint.
+isolation_window_width: 4.0
 # How far the isolation window's center sits from the recorded precursor m/z,
 # in m/z, for methods that offset it. Only read when a width is set.
 isolation_window_offset: 0.0
@@ -73,8 +75,10 @@ chimera: true
 # training batch, up to this many, and fills the rest with single-peptide
 # spectra. Empty trains on the data as it comes.
 chimera_curriculum:
-# Number of spectra in one inference batch.
-predict_batch_size: 1024
+# Number of spectra in one inference batch. Kept small so several decodes
+# can share one GPU; the mass search runs one spectrum at a time, so this
+# costs little time, and predictions do not depend on it.
+predict_batch_size: 256
 # Number of PSMs for each spectrum.
 top_match: 1
 # The hardware accelerator to use. Must be one of:
@@ -177,7 +181,8 @@ dim_intensity:
 # The number of iterations for the linear warm-up of the learning rate.
 warmup_iters: 100_000
 # The number of iterations for the cosine half period of the learning rate.
-cosine_schedule_period_iters: 1_800_000
+# The schedule is not clamped: past this many steps the rate rises again.
+cosine_schedule_period_iters: 2_700_000
 # Learning rate for the auxiliary AdamW parameter group (embeddings, output
 # head, biases, and normalization parameters).
 learning_rate: 5e-4
@@ -205,8 +210,10 @@ train_label_smoothing: 0.01
 # TRAINING/INFERENCE OPTIONS
 # Number of spectra in one training batch.
 train_batch_size: 32
-# Max number of training epochs.
-max_epochs: 22
+# Max number of training epochs: the first whole epoch past the cosine
+# minimum (2.7M steps) on a ~3.75M-spectrum training set, which gives about
+# 86k steps per epoch at batch size 32 (N / 43.6). Rescale for other sizes.
+max_epochs: 34
 # Continue the run a checkpoint came from instead of loading only its
 # weights: optimizer and scheduler state, the step count, and the training
 # hyperparameters (learning rates, schedule, loss weights, ...) all come from

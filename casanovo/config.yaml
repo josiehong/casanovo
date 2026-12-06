@@ -121,12 +121,17 @@ n_layers: 9
 dropout: 0.0
 # Number of dimensions to use for encoding peak intensity.
 dim_intensity:
+# The chimeric model is fine-tuned from the released Casanovo v5.2 weights
+# (casanovo train --model <v5.2 checkpoint>), so the schedule below is a
+# fine-tuning one: a short warm-up to settle the new separator rows, and a
+# lower peak rate to keep the pretrained features.
 # The number of iterations for the linear warm-up of the learning rate.
-warmup_iters: 100_000
+warmup_iters: 10_000
 # The number of iterations for the cosine half period of the learning rate.
-cosine_schedule_period_iters: 600_000
+# The best checkpoints came at this minimum (~1.85M steps).
+cosine_schedule_period_iters: 1_800_000
 # Learning rate for weight updates during training.
-learning_rate: 5e-4
+learning_rate: 2e-4
 # Regularization term for weight updates.
 weight_decay: 1e-5
 # Amount of label smoothing when computing the training loss.

@@ -23,10 +23,12 @@ import einops
 import lightning.pytorch as pl
 import numpy as np
 import torch
+import tqdm
 from depthcharge.tokenizers import PeptideTokenizer
 
 from .. import config
 from ..data import ms_io, psm
+from ..data.db_utils import PROTON
 from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
 from . import evaluate
 from .muon import MuonWithAuxAdamW
@@ -299,6 +301,9 @@ class Spec2Pep(pl.LightningModule):
         self.calculate_precision = calculate_precision
         self.n_log = n_log
         self._history = []
+        # Per-file validation metadata; set by ModelRunner.train() before fit.
+        self.val_stems: list = []
+        self.n_main_loaders: int = 0
 
         # Output writer during predicting.
         self.out_writer = out_writer
@@ -333,7 +338,9 @@ class Spec2Pep(pl.LightningModule):
             persistent=False,
         )
 
-        # Register tensor buffer for amino acid token masses
+        # Register tensor buffer for amino acid token masses. Upstream v5.2
+        # dropped it with the de novo precursor mass check (#575); the NAR's
+        # precise mass control (_pmc_decode) still reads it.
         self.register_buffer(
             "token_masses",
             torch.zeros(self.vocab_size, dtype=torch.float64),
@@ -469,6 +476,7 @@ class Spec2Pep(pl.LightningModule):
         batch: Dict[str, torch.Tensor],
         *args,
         mode: str = "train",
+        suffix: str = "",
     ) -> torch.Tensor:
         """
         A single training step.
@@ -483,13 +491,15 @@ class Spec2Pep(pl.LightningModule):
             contains the peptide sequences for training.
         mode : str
             Logging key to describe the current stage.
+        suffix : str
+            Appended to every logged key, e.g. ``"/<file>"`` for a
+            tracking-only validation file (see ``validation_step``).
 
         Returns
         -------
         torch.Tensor
             The loss of the training step.
         """
-
         pred, truth, intermediates = self._forward_step(
             batch, return_intermediates=True
         )
@@ -509,31 +519,28 @@ class Spec2Pep(pl.LightningModule):
         # what the optimizer sees; logging that instead would mix in the
         # shallower layers' worse predictions and both compare wrongly against
         # earlier curves and pick checkpoints on the wrong quantity.
-        self.log(
-            f"{mode}_CTCLoss",
-            loss.detach(),
+        # add_dataloader_idx=False: with several validation files (upstream
+        # v5.2's per-file validation) Lightning would otherwise append
+        # "/dataloader_idx_N" to every key, and the checkpoint monitor would
+        # no longer find `valid_CTCLoss`.
+        log_kwargs = dict(
+            add_dataloader_idx=False,
             on_step=False,
             on_epoch=True,
             sync_dist=True,
             batch_size=truth.shape[0],
         )
-        self._log_chimeric_split(mode, per_spectrum, batch)
+        self.log(f"{mode}_CTCLoss{suffix}", loss.detach(), **log_kwargs)
+        self._log_chimeric_split(mode, per_spectrum, batch, suffix)
         if aux is not None:
             loss = (1 - self.inter_ctc_weight) * loss + (
                 self.inter_ctc_weight * aux
             )
             for key, value in (
-                (f"{mode}_CTCLoss_intermediate", aux),
-                (f"{mode}_CTCLoss_total", loss),
+                (f"{mode}_CTCLoss_intermediate{suffix}", aux),
+                (f"{mode}_CTCLoss_total{suffix}", loss),
             ):
-                self.log(
-                    key,
-                    value.detach(),
-                    on_step=False,
-                    on_epoch=True,
-                    sync_dist=True,
-                    batch_size=truth.shape[0],
-                )
+                self.log(key, value.detach(), **log_kwargs)
         return loss
 
     def _log_chimeric_split(
@@ -541,6 +548,7 @@ class Spec2Pep(pl.LightningModule):
         mode: str,
         per_spectrum: torch.Tensor,
         batch: Dict[str, torch.Tensor],
+        suffix: str = "",
     ) -> None:
         """
         Log the loss of chimeric and single-peptide spectra separately.
@@ -563,6 +571,8 @@ class Spec2Pep(pl.LightningModule):
             The final layer's loss of each spectrum.
         batch : Dict[str, torch.Tensor]
             The batch, holding the second target under ``seq_2``.
+        suffix : str
+            Appended to every logged key.
         """
         if not self.chimera or "seq_2" not in batch:
             return
@@ -572,8 +582,9 @@ class Spec2Pep(pl.LightningModule):
             if not count:
                 continue
             self.log(
-                f"{mode}_CTCLoss_{name}",
+                f"{mode}_CTCLoss_{name}{suffix}",
                 per_spectrum[mask].mean().detach(),
+                add_dataloader_idx=False,
                 on_step=False,
                 on_epoch=True,
                 sync_dist=True,
@@ -989,7 +1000,10 @@ class Spec2Pep(pl.LightningModule):
         return loss, torch.stack(aux).mean(), per_spectrum
 
     def validation_step(
-        self, batch: Dict[str, torch.Tensor], *args
+        self,
+        batch: Dict[str, torch.Tensor],
+        batch_idx: int,
+        dataloader_idx: int = 0,
     ) -> torch.Tensor:
         """
         A single validation step.
@@ -998,19 +1012,39 @@ class Spec2Pep(pl.LightningModule):
         ----------
         batch : Dict[str, torch.Tensor]
             A batch from the SpectrumDataset, which contains keys:
-            A batch from the SpectrumDataset, which contains keys:
             ``mz_array``, ``intensity_array``, ``precursor_mz``, and
             ``precursor_charge``, each pointing to tensors with the
             corresponding data. The ``seq`` key is optional and
             contains the peptide sequences for training.
+        batch_idx : int
+            Index of the current batch within its dataloader.
+        dataloader_idx : int
+            Index of the dataloader this batch comes from. Dataloaders
+            0..n_main_loaders-1 are "main" validation files that contribute
+            to the aggregate ``valid_CTCLoss`` used for checkpoint selection.
+            Higher indices are "tracking" files logged per-file only.
 
         Returns
         -------
         torch.Tensor
             The loss of the validation step.
         """
-        # Record the loss.
-        loss = self.training_step(batch, mode="valid")
+        # Main files (0..n_main_loaders-1) are logged together under the
+        # `valid_CTCLoss` keys, which drive best-checkpoint selection, as
+        # before v5.2. Tracking-only files (--tracking_peak_path) are logged
+        # per file, as `valid_CTCLoss/<file>`, and never reach the aggregate.
+        n_main = self.n_main_loaders if self.n_main_loaders > 0 else 1
+        is_main = dataloader_idx < n_main
+        if is_main:
+            loss = self.training_step(batch, mode="valid")
+        else:
+            stem = (
+                self.val_stems[dataloader_idx]
+                if dataloader_idx < len(self.val_stems)
+                else str(dataloader_idx)
+            )
+            return self.training_step(batch, mode="valid", suffix=f"/{stem}")
+
         if not self.calculate_precision:
             return loss
 
@@ -1036,7 +1070,12 @@ class Spec2Pep(pl.LightningModule):
             )
         )
 
-        log_args = dict(on_step=False, on_epoch=True, sync_dist=True)
+        log_args = dict(
+            add_dataloader_idx=False,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
         self.log(
             "pep_precision", pep_precision, **log_args, batch_size=batch_size
         )
@@ -2343,14 +2382,22 @@ class Spec2Pep(pl.LightningModule):
             key = f"valid_CTCLoss_{kind}"
             if key in callback_metrics:
                 metrics[key] = callback_metrics[key].detach().item()
+        # Tracking-only validation files, one entry each (see
+        # validation_step).
+        for stem in self.val_stems:
+            key = f"valid_CTCLoss/{stem}"
+            if key in callback_metrics:
+                metrics[f"valid/{stem}"] = callback_metrics[key].detach().item()
 
         if self.calculate_precision:
-            metrics["valid_aa_precision"] = (
-                callback_metrics["aa_precision"].detach().item()
-            )
-            metrics["valid_pep_precision"] = (
-                callback_metrics["pep_precision"].detach().item()
-            )
+            if "aa_precision" in callback_metrics:
+                metrics["valid_aa_precision"] = (
+                    callback_metrics["aa_precision"].detach().item()
+                )
+            if "pep_precision" in callback_metrics:
+                metrics["valid_pep_precision"] = (
+                    callback_metrics["pep_precision"].detach().item()
+                )
         self._history.append(metrics)
         self._log_history()
 
@@ -2379,10 +2426,13 @@ class Spec2Pep(pl.LightningModule):
                 spec_match.aa_scores[1] *= spec_match.aa_scores[0]
                 spec_match.aa_scores = spec_match.aa_scores[1:]
 
-            # Compute the precursor m/z of the predicted peptide.
-            spec_match.calc_mz = self.tokenizer.calculate_precursor_ions(
-                spec_match.sequence, torch.tensor(spec_match.charge)
-            ).item()
+            # Compute the precursor m/z if not already set (e.g. from the
+            # peptide database in DB search mode).
+            if np.isnan(spec_match.calc_mz):
+                spec_match.calc_mz = self.tokenizer.calculate_precursor_ions(
+                    spec_match.sequence,
+                    torch.tensor(spec_match.charge),
+                ).item()
 
             self.out_writer.psms.append(spec_match)
 
@@ -2652,11 +2702,15 @@ class DbSpec2Pep(Spec2Pep):
             )
         )
 
-        # Determine the parent proteins only for the retained PSMs.
+        # Determine the parent proteins and calc_mz only for the retained PSMs.
         for pred in predictions:
             pred.protein = self.protein_database.get_associated_protein(
                 pred.sequence
             )
+            calc_mass = self.protein_database.db_peptides.loc[
+                pred.sequence, "calc_mass"
+            ]
+            pred.calc_mz = float(calc_mass) / pred.charge + PROTON
 
         return predictions
 
@@ -2703,8 +2757,8 @@ class DbSpec2Pep(Spec2Pep):
         batch_size = batch["precursor_charge"].shape[0]
 
         # Iterate precursor charges and m/z values per spectrum.
-        charge_iter = batch["precursor_charge"]  # tensor[B]
-        mz_iter = batch["precursor_mz"]  # tensor[B]
+        charge_iter = batch["precursor_charge"].detach().cpu().tolist()
+        mz_iter = batch["precursor_mz"].detach().cpu().tolist()
 
         # Use pre-computed encoder outputs if available; otherwise compute once here.
         if enc_cache is None:
@@ -2720,26 +2774,34 @@ class DbSpec2Pep(Spec2Pep):
         for i, (precursor_charge, precursor_mz) in enumerate(
             zip(charge_iter, mz_iter)
         ):
-            for cand in self.protein_database.get_candidates(
+            spec_cands = self.protein_database.get_candidates(
                 precursor_mz, precursor_charge
-            ):
-                candidates.append((i, cand))
+            )
+            candidates.extend((i, cand) for cand in spec_cands)
 
-            # Yield a batch if sufficient candidates are found or all spectra have been processed.
-            while len(candidates) >= batch_size or (
-                i == batch_size - 1 and len(candidates) > 0
-            ):
-                batch_candidates = candidates[:batch_size]
+        if len(candidates) == 0:
+            return
+
+        # Yield PSM sub-batches with a progress bar.
+        progress = tqdm.tqdm(
+            total=len(candidates),
+            desc="Scoring candidates",
+            unit="PSM",
+            leave=False,
+        )
+        try:
+            for start in range(0, len(candidates), batch_size):
+                batch_candidates = candidates[start : start + batch_size]
 
                 # Repeat the spectrum information for each candidate to be matched.
                 psm_batch = {key: [] for key in [*batch.keys(), "seq"]}
                 for spec_i, cand in batch_candidates:
-                    for key in batch.keys():
+                    for key in batch:
                         psm_batch[key].append(batch[key][spec_i])
                     psm_batch["seq"].append(cand)
 
                 # Convert tensor items to batched tensors on the correct device.
-                for key in psm_batch.keys():
+                for key in psm_batch:
                     if isinstance(psm_batch[key][0], torch.Tensor):
                         psm_batch[key] = torch.stack(psm_batch[key]).to(
                             self.decoder.device
@@ -2763,12 +2825,12 @@ class DbSpec2Pep(Spec2Pep):
                 psm_batch["precursors"] = precursors_all.index_select(
                     0, spec_idx
                 )
-
                 # Yield the PSM batch for processing.
                 yield psm_batch
 
-                # Remove the processed candidates and continue.
-                candidates = candidates[batch_size:]
+                progress.update(len(batch_candidates))
+        finally:
+            progress.close()
 
 
 def _calc_match_score(
@@ -2871,35 +2933,8 @@ class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
         return lr_factor
 
 
-def _calc_mass_error(
-    calc_mz: float, obs_mz: float, charge: int, isotope: int = 0
-) -> float:
-    """
-    Calculate the mass error in ppm between the theoretical m/z and the
-    observed m/z, optionally accounting for an isotopologue mismatch.
-
-    Parameters
-    ----------
-    calc_mz : float
-        The theoretical m/z.
-    obs_mz : float
-        The observed m/z.
-    charge : int
-        The charge.
-    isotope : int
-        Correct for the given number of C13 isotopes (default: 0).
-
-    Returns
-    -------
-    float
-        The mass error in ppm.
-    """
-    return (calc_mz - (obs_mz - isotope * 1.00335 / charge)) / obs_mz * 10**6
-
-
 def _peptide_score(
     aa_scores: np.ndarray,
-    fits_precursor_mz: Union[bool, np.ndarray] = True,
     lengths: Optional[np.ndarray] = None,
 ) -> Union[float, np.ndarray]:
     """
@@ -2915,9 +2950,6 @@ def _peptide_score(
     aa_scores : np.ndarray
         A 1D array of amino acid scores for a single peptide, or a 2D
         padded array for a batch of peptides.
-    fits_precursor_mz : bool or np.ndarray
-        Flag or array of flags indicating whether predictions fit the
-        precursor m/z filter.
     lengths : Optional[np.ndarray]
         An array of peptide lengths, required when `aa_scores` is a 2D
         (batched) array.
@@ -2935,8 +2967,6 @@ def _peptide_score(
         peptide_log_score = np.sum(log_scores)
         peptide_score = np.exp(peptide_log_score)
 
-        if not fits_precursor_mz:
-            peptide_score -= 1
         return peptide_score
 
     # BATCH PATH: database search
@@ -2950,11 +2980,5 @@ def _peptide_score(
         idx = np.arange(batch_size)
         peptide_log_scores = cumsum[idx, np.maximum(lengths - 1, 0)]
         peptide_scores = np.exp(peptide_log_scores)
-
-        if isinstance(fits_precursor_mz, (bool, np.bool_)):
-            if not fits_precursor_mz:
-                peptide_scores -= 1
-        else:
-            peptide_scores[~fits_precursor_mz] -= 1
 
         return peptide_scores

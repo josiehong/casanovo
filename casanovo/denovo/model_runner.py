@@ -559,6 +559,7 @@ class ModelRunner:
         model_params = dict(
             min_peptide_len=self.config.min_peptide_len,
             top_match=self.config.top_match,
+            chimera_max_peak_iou=self.config.chimera_max_peak_iou,
             n_beams=self.config.n_beams,
             n_log=self.config.n_log,
             max_charge=self.config.max_charge,
@@ -583,6 +584,7 @@ class ModelRunner:
             min_peptide_len=self.config.min_peptide_len,
             max_peptide_len=self.config.max_peptide_len,
             top_match=self.config.top_match,
+            chimera_max_peak_iou=self.config.chimera_max_peak_iou,
             n_beams=self.config.n_beams,
             n_log=self.config.n_log,
             warmup_iters=self.config.warmup_iters,

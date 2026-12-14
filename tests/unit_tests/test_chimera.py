@@ -225,3 +225,106 @@ def test_split_chimeric_prediction_drops_repeats(tiny_config):
     aa_scores = np.full(len(tokens), 0.9)
     preds = model._split_prediction(tokens, aa_scores, pep_score=0.7)
     assert {seq for _, _, seq in preds} == {"PEMK", "PEM[Oxidation]K"}
+
+
+def _fragment_mzs(residues, peptide, charges=(1,)):
+    """b and y ion m/z of an unmodified peptide, as a zero-padded tensor."""
+    masses = np.array([residues[aa] for aa in peptide])
+    prefix = np.cumsum(masses)[:-1]
+    neutral = np.concatenate((prefix, masses.sum() - prefix + 18.010565))
+    mz = np.concatenate([(neutral + z * 1.007276) / z for z in charges])
+    return torch.tensor(np.append(np.sort(mz), [0.0, 0.0]))
+
+
+def _chimeric_beam(model, first, second):
+    """The beam search cache of one spectrum with a single finished beam
+    holding two peptides, ``first`` scoring higher."""
+    model.tokenizer.reverse = False
+    index = model.tokenizer.index
+    tokens = [index[aa] for aa in first] + [model.chimeric_separator_idx]
+    tokens += [index[aa] for aa in second] + [model.stop_token]
+    scores = [0.9] * (len(first) + 1) + [0.5] * len(second) + [0.9]
+    length = len(tokens)
+    cache_tokens = torch.zeros(1, 1, length, length, dtype=torch.int32)
+    cache_scores = torch.zeros(1, 1, length, length)
+    cache_tokens[0, 0, -1] = torch.tensor(tokens)
+    cache_scores[0, 0, -1] = torch.tensor(scores)
+    return cache_tokens, cache_scores
+
+
+def test_top_peptide_drops_peak_overlap_variant(tiny_config):
+    """Two variants of one peptide match the same peaks: the spectrum
+    reaches _split_prediction through _get_top_peptide, and the
+    lower-scoring variant is dropped."""
+    model = _chimera_model(tiny_config, chimera_max_peak_iou=0.2)
+    mzs = _fragment_mzs(model.tokenizer.residues, "PEPTIDEK")[None]
+    precursors = torch.tensor([[1000.0, 2.0, 501.0]])
+    cache = _chimeric_beam(model, "PEPTIDEK", "PEPTIEDK")
+    preds = next(model._get_top_peptide(*cache, mzs, precursors))
+    assert [seq for _, _, seq in preds] == ["PEPTIDEK"]
+
+
+def test_top_peptide_keeps_two_peptides_with_own_peaks(tiny_config):
+    """The two peptides of a real chimera share few peaks: keep both."""
+    model = _chimera_model(tiny_config, chimera_max_peak_iou=0.2)
+    residues = model.tokenizer.residues
+    mzs = torch.cat(
+        (
+            _fragment_mzs(residues, "PEPTIDEK"),
+            _fragment_mzs(residues, "LLGGSSAAR"),
+        )
+    )[None]
+    precursors = torch.tensor([[1000.0, 2.0, 501.0]])
+    cache = _chimeric_beam(model, "PEPTIDEK", "LLGGSSAAR")
+    preds = next(model._get_top_peptide(*cache, mzs, precursors))
+    assert [seq for _, _, seq in preds] == ["PEPTIDEK", "LLGGSSAAR"]
+
+
+def test_top_peptide_peak_overlap_off(tiny_config):
+    """Without a threshold, an overlapping pair is kept."""
+    model = _chimera_model(tiny_config, chimera_max_peak_iou=None)
+    mzs = _fragment_mzs(model.tokenizer.residues, "PEPTIDEK")[None]
+    precursors = torch.tensor([[1000.0, 2.0, 501.0]])
+    cache = _chimeric_beam(model, "PEPTIDEK", "PEPTIEDK")
+    assert len(next(model._get_top_peptide(*cache, mzs, precursors))) == 2
+
+
+def test_peak_iou_fragment_charges_follow_precursor_charge(tiny_config):
+    """Fragment charges go up to min(2, precursor charge - 1)."""
+    model = _chimera_model(tiny_config)
+    mz = _fragment_mzs(model.tokenizer.residues, "PEPTIDEK", charges=(2,))
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 2) == 0.0
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3) > 0.5
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_residue_masses_nterm_first_with_mods(tiny_config, reverse):
+    """N-terminus first in either tokenizer order; an N-terminal
+    modification is carried by the first residue."""
+    model = _chimera_model(tiny_config)
+    model.tokenizer.reverse = reverse
+    residues = model.tokenizer.residues
+    masses = model._residue_masses("[Acetyl]-PEM[Oxidation]K")
+    expected = [
+        residues["P"] + residues["[Acetyl]-"],
+        residues["E"],
+        residues["M[Oxidation]"],
+        residues["K"],
+    ]
+    np.testing.assert_allclose(masses, expected)
+
+
+def test_config_chimera_max_peak_iou_optional_and_empty(tmp_path):
+    """A user config may omit chimera_max_peak_iou (the default 0.2) or
+    leave it empty (off)."""
+    import yaml
+
+    default = yaml.safe_load(Config._default_config.read_text())
+    assert default["chimera_max_peak_iou"] == 0.2
+    path = tmp_path / "user.yaml"
+    del default["chimera_max_peak_iou"]
+    path.write_text(yaml.safe_dump(default))
+    assert Config(str(path)).chimera_max_peak_iou == 0.2
+    default["chimera_max_peak_iou"] = None
+    path.write_text(yaml.safe_dump(default))
+    assert Config(str(path)).chimera_max_peak_iou is None

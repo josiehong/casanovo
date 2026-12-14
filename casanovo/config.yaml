@@ -17,6 +17,15 @@ max_peptide_len: 100
 predict_batch_size: 1024
 # Number of PSMs for each spectrum.
 top_match: 1
+# Chimeric predictions only. Two peptides of one prediction that explain
+# mostly the same fragment peaks are two variants of one peptide, not two
+# peptides. Each peptide's b and y ions (fragment charges 1 to min(2, precursor
+# charge - 1)) are matched to the spectrum's peaks within 20 ppm, and when the
+# IoU of the two sets of matched peaks (by peak count, not intensity) exceeds
+# this value, the lower-scoring peptide is dropped. A peptide that matches no
+# peak gives IoU 0, so both are kept. Empty keeps both peptides whatever their
+# overlap. Read during decoding only; optional in a user config.
+chimera_max_peak_iou: 0.2
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".
 accelerator: "auto"

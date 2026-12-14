@@ -552,6 +552,88 @@ def test_select_chimera_drops_internal_nterm_mods():
     assert [m.sequence for m in kept] == ["PEPTIDEK"]
 
 
+def _fragment_mzs(peptide, charges=(1,)):
+    """b and y ion m/z of an unmodified peptide, computed independently of
+    the model, as a zero-padded m/z tensor."""
+    masses = np.array([Config().residues[aa] for aa in peptide])
+    prefix = np.cumsum(masses)[:-1]
+    neutral = np.concatenate((prefix, masses.sum() - prefix + H2O_MASS))
+    mz = np.concatenate([(neutral + z * PROTON_MASS) / z for z in charges])
+    return torch.tensor(np.append(np.sort(mz), [0.0, 0.0]))
+
+
+def test_select_chimera_drops_peak_overlap_variant():
+    """Two variants of one peptide match the same peaks: keep the
+    higher-scoring one."""
+    model = _model(chimera_max_peak_iou=0.2)
+    mz = _fragment_mzs("PEPTIDEK")
+    # Swapping two residues keeps every ion but the ones between them.
+    kept = model._select_chimera(
+        [_match("PEPTIEDK", 0.4), _match("PEPTIDEK", 0.9)], mz, 2
+    )
+    assert [m.sequence for m in kept] == ["PEPTIDEK"]
+
+
+def test_select_chimera_keeps_two_peptides_with_own_peaks():
+    """The two peptides of a real chimera share few peaks: keep both."""
+    model = _model(chimera_max_peak_iou=0.2)
+    mz = torch.cat((_fragment_mzs("PEPTIDEK"), _fragment_mzs("LLGGSSAAR")))
+    kept = model._select_chimera(
+        [_match("PEPTIDEK", 0.9), _match("LLGGSSAAR", 0.8)], mz, 2
+    )
+    assert [m.sequence for m in kept] == ["PEPTIDEK", "LLGGSSAAR"]
+
+
+def test_select_chimera_peak_overlap_off():
+    """Without a threshold, an overlapping pair is kept."""
+    model = _model(chimera_max_peak_iou=None)
+    kept = model._select_chimera(
+        [_match("PEPTIDEK", 0.9), _match("PEPTIEDK", 0.4)],
+        _fragment_mzs("PEPTIDEK"),
+        2,
+    )
+    assert len(kept) == 2
+
+
+def test_peak_iou_fragment_charges_follow_precursor_charge():
+    """Fragment charges go up to min(2, precursor charge - 1)."""
+    model = _model()
+    mz = _fragment_mzs("PEPTIDEK", charges=(2,))  # doubly charged ions only
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 2) == 0.0
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3) > 0.5
+
+
+def test_residue_masses_nterm_first_with_mods():
+    """N-terminus first despite the reversed tokenizer; an N-terminal
+    modification is carried by the first residue."""
+    model = _model()
+    residues = Config().residues
+    masses = model._residue_masses("[Acetyl]-PEM[Oxidation]K")
+    expected = [
+        residues["P"] + residues["[Acetyl]-"],
+        residues["E"],
+        residues["M[Oxidation]"],
+        residues["K"],
+    ]
+    np.testing.assert_allclose(masses, expected)
+
+
+def test_config_empty_value_turns_option_off(tmp_path):
+    """An option a user config leaves empty is off, not the default."""
+    import yaml
+
+    default = yaml.safe_load(Config._default_config.read_text())
+    assert default["chimera_max_peak_iou"] == 0.2
+    assert Config().chimera_max_peak_iou == 0.2
+    default["chimera_max_peak_iou"] = None
+    default["isolation_window_width"] = None
+    path = tmp_path / "user.yaml"
+    path.write_text(yaml.safe_dump(default))
+    config = Config(str(path))
+    assert config.chimera_max_peak_iou is None
+    assert config.isolation_window_width is None
+
+
 def test_build_psm_returns_none_when_nothing_decoded():
     """An empty slot produces no PSM."""
     model = _model()

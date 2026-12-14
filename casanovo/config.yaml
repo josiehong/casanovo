@@ -75,6 +75,15 @@ chimera: true
 # training batch, up to this many, and fills the rest with single-peptide
 # spectra. Empty trains on the data as it comes.
 chimera_curriculum:
+# Chimeric mode only. Two predictions on one spectrum that explain mostly the
+# same fragment peaks are two variants of one peptide, not two peptides. Each
+# peptide's b and y ions (fragment charges 1 to min(2, precursor charge - 1))
+# are matched to the spectrum's peaks within 20 ppm, and when the IoU of the
+# two sets of matched peaks (by peak count, not intensity) exceeds this value,
+# the lower-scoring peptide is dropped. A peptide that matches no peak gives
+# IoU 0, so both are kept. Empty keeps both peptides whatever their overlap.
+# Read during decoding only, so changing it does not invalidate a checkpoint.
+chimera_max_peak_iou: 0.2
 # Number of spectra in one inference batch. Kept small so several decodes
 # can share one GPU; the mass search runs one spectrum at a time, so this
 # costs little time, and predictions do not depend on it.

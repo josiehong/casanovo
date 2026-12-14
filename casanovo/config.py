@@ -34,6 +34,7 @@ _config_optional = frozenset(
         "charge_range",
         "chimera",
         "chimera_curriculum",
+        "chimera_max_peak_iou",
         "decoder_frames",
         "isolation_window_offset",
         "isolation_window_width",
@@ -79,6 +80,7 @@ class Config:
         decoder_frames=int,
         chimera=bool,
         chimera_curriculum=int,
+        chimera_max_peak_iou=float,
         predict_batch_size=int,
         top_match=int,
         accelerator=str,
@@ -251,6 +253,11 @@ class Config:
                 self._params["residues"] = residues
             elif param_val is not None:
                 self._params[param] = param_type(param_val)
+            else:
+                # An option the user config leaves empty means "off", even
+                # where the packaged default is set (e.g. chimera_max_peak_iou,
+                # isolation_window_width); without this the default won.
+                self._params[param] = None
         except (TypeError, ValueError) as err:
             logger.error(
                 "Incorrect type for configuration value %s: %s", param, err

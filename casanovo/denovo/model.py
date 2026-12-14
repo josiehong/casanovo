@@ -38,6 +38,14 @@ logger = logging.getLogger("casanovo")
 H2O_MASS = depthcharge.constants.H2O
 ISOTOPE_SPACING = depthcharge.constants.C13
 PROTON_MASS = 1.007276
+# How the peak overlap of a chimeric prediction's two peptides is measured
+# (`_select_chimera`, `chimera_max_peak_iou`): b and y ions at fragment charges
+# 1 to min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), a peak matched within
+# OVERLAP_TOL_PPM of an ion. Fixed rather than configurable, as the 0.2 IoU
+# threshold was chosen with exactly these (results/yuhhong/2026-10-23error_catalog,
+# plot_peak_iou.py).
+OVERLAP_TOL_PPM = 20.0
+OVERLAP_MAX_FRAG_CHARGE = 2
 # Precise mass control (PMC) decoding settings: the mass discretization
 # step, the headroom added to the mass axis so that rounding cannot carry
 # a valid path off the end of it, a cap on the backtracking table size,
@@ -159,6 +167,11 @@ class Spec2Pep(pl.LightningModule):
         Sequence two co-fragmented peptides per spectrum, one in each half
         of the decoder frames, instead of a single peptide across all of
         them.
+    chimera_max_peak_iou : Optional[float]
+        Chimeric mode only. When the IoU of the fragment peaks the two
+        peptides of a spectrum match exceeds this, the lower-scoring one
+        is dropped as a variant of the other (`_select_chimera`). `None`
+        keeps both whatever their overlap.
     **kwargs : Dict
         Additional keyword arguments for the optimizer: ``muon_lr`` and
         ``muon_momentum`` configure the Muon parameter group; the rest
@@ -192,6 +205,7 @@ class Spec2Pep(pl.LightningModule):
         calculate_precision: bool = False,
         tokenizer: PeptideTokenizer | None = None,
         chimera: bool = False,
+        chimera_max_peak_iou: Optional[float] = None,
         **kwargs: Dict,
     ):
         super().__init__()
@@ -294,6 +308,7 @@ class Spec2Pep(pl.LightningModule):
         # searches, identical to single-peptide sequencing, and lets PMC run
         # per slot with no changes.
         self.chimera = chimera
+        self.chimera_max_peak_iou = chimera_max_peak_iou
         self.n_decoder_frames = decoder_frames
         self.chimera_split = 1 + decoder_frames // 2
 
@@ -1995,7 +2010,7 @@ class Spec2Pep(pl.LightningModule):
             Predicted PSMs for the given batch of spectra.
         """
         logits, _ = self._forward_step(batch)
-        _, _, precursors, _ = self._process_batch(batch)
+        mzs, _, precursors, _ = self._process_batch(batch)
 
         if self.chimera:
             # One peptide per slot of frames. Each slot is a self-contained
@@ -2024,7 +2039,11 @@ class Spec2Pep(pl.LightningModule):
                 if match is not None:
                     matches.append(match)
             if self.chimera:
-                matches = self._select_chimera(matches)
+                matches = self._select_chimera(
+                    matches,
+                    None if mzs is None else mzs[i],
+                    int(precursors[i, 1].item()),
+                )
             predictions.extend(matches)
 
         return predictions
@@ -2268,7 +2287,10 @@ class Spec2Pep(pl.LightningModule):
         )
 
     def _select_chimera(
-        self, matches: List[psm.PepSpecMatch]
+        self,
+        matches: List[psm.PepSpecMatch],
+        mz: Optional[torch.Tensor] = None,
+        precursor_charge: Optional[int] = None,
     ) -> List[psm.PepSpecMatch]:
         """
         Choose which of a spectrum's slots to report.
@@ -2279,10 +2301,23 @@ class Spec2Pep(pl.LightningModule):
         Both slots can converge on the same peptide, so keep the
         higher-scoring copy of any duplicate.
 
+        They can also converge on two variants of one peptide (an isobaric
+        swap, a moved modification), which explain nearly the same fragment
+        peaks; the two peptides of a real chimeric spectrum share few. So
+        when ``chimera_max_peak_iou`` is set and the spectrum is given, the
+        lower-scoring of two peptides is dropped when the IoU of the peaks
+        they match exceeds it (``_peak_iou``).
+
         Parameters
         ----------
         matches : List[psm.PepSpecMatch]
             The PSMs decoded from one spectrum, at most one per slot.
+        mz : Optional[torch.Tensor]
+            The spectrum's m/z values as the model sees them (preprocessed,
+            zero-padded). Without it the peak overlap is not checked.
+        precursor_charge : Optional[int]
+            The spectrum's annotated precursor charge, which caps the
+            fragment charges matched.
 
         Returns
         -------
@@ -2304,7 +2339,111 @@ class Spec2Pep(pl.LightningModule):
                 continue
             seen.add(match.sequence)
             kept.append(match)
+        if (
+            len(kept) == 2
+            and self.chimera_max_peak_iou is not None
+            and mz is not None
+            and precursor_charge is not None
+        ):
+            iou = self._peak_iou(
+                kept[0].sequence, kept[1].sequence, mz, precursor_charge
+            )
+            if iou > self.chimera_max_peak_iou:
+                # `kept` is in descending score order: drop the second.
+                kept = kept[:1]
         return kept
+
+    def _peak_iou(
+        self,
+        sequence_a: str,
+        sequence_b: str,
+        mz: torch.Tensor,
+        precursor_charge: int,
+    ) -> float:
+        """
+        The IoU of the fragment peaks two peptides match in one spectrum.
+
+        Peaks matched by both, over peaks matched by either, counting each
+        peak once whatever its intensity, and whichever ion of each peptide
+        it matched (a b ion of one may be a y ion of the other). Each
+        peptide's b and y ions are taken at fragment charges 1 to
+        min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), and a peak is
+        matched within OVERLAP_TOL_PPM of an ion. 0 when no peak is matched
+        by either, or when a peptide has a token without a mass, so the
+        pair is kept.
+
+        Parameters
+        ----------
+        sequence_a, sequence_b : str
+            The two peptides, as reported (ProForma).
+        mz : torch.Tensor
+            The spectrum's m/z values, zero-padded.
+        precursor_charge : int
+            The annotated precursor charge.
+
+        Returns
+        -------
+        float
+            The IoU, in [0, 1].
+        """
+        peaks = mz.detach().cpu().double().numpy()
+        peaks = np.sort(peaks[peaks > 0])
+        charges = range(
+            1, min(OVERLAP_MAX_FRAG_CHARGE, max(precursor_charge - 1, 1)) + 1
+        )
+        matched = []
+        for sequence in (sequence_a, sequence_b):
+            masses = self._residue_masses(sequence)
+            if masses is None:
+                return 0.0
+            prefix = np.cumsum(masses)[:-1]
+            neutral = np.concatenate(
+                (prefix, masses.sum() - prefix + H2O_MASS)
+            )
+            ions = np.concatenate(
+                [(neutral + z * PROTON_MASS) / z for z in charges]
+            )
+            tol = OVERLAP_TOL_PPM * 1e-6
+            lo = np.searchsorted(peaks, ions * (1 - tol))
+            hi = np.searchsorted(peaks, ions * (1 + tol), side="right")
+            matched.append(
+                {k for a, b in zip(lo, hi) for k in range(a, b)}
+            )
+        union = len(matched[0] | matched[1])
+        return len(matched[0] & matched[1]) / union if union else 0.0
+
+    def _residue_masses(self, sequence: str) -> Optional[np.ndarray]:
+        """
+        Per-residue masses of a ProForma peptide, N-terminus first.
+
+        An N-terminal modification is added to the first residue, so the
+        b ions carry it. None when a token has no mass in the tokenizer.
+
+        Parameters
+        ----------
+        sequence : str
+            The peptide sequence.
+
+        Returns
+        -------
+        Optional[np.ndarray]
+            The masses, one per residue.
+        """
+        tokens = self.tokenizer.split(sequence)
+        if self.tokenizer.reverse:
+            # `split` returns the tokens in the tokenizer's order.
+            tokens = tokens[::-1]
+        masses, carry = [], 0.0
+        for token in tokens:
+            mass = self.tokenizer.residues.get(token)
+            if mass is None:
+                return None
+            if token.endswith("-"):
+                carry += mass
+                continue
+            masses.append(mass + carry)
+            carry = 0.0
+        return np.array(masses) if masses else None
 
     def _residue_len(self, sequence: str) -> int:
         """

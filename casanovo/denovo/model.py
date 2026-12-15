@@ -40,7 +40,8 @@ ISOTOPE_SPACING = depthcharge.constants.C13
 PROTON_MASS = 1.007276
 # How the peak overlap of a chimeric prediction's two peptides is measured
 # (`_select_chimera`, `chimera_max_peak_iou`): b and y ions at fragment charges
-# 1 to min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), a peak matched within
+# 1 to min(OVERLAP_MAX_FRAG_CHARGE, z - 1), z the precursor charge decoded for
+# that peptide (each peptide its own), a peak matched within
 # OVERLAP_TOL_PPM of an ion. Fixed rather than configurable, as the 0.2 IoU
 # threshold was chosen with exactly these (results/yuhhong/2026-10-23error_catalog,
 # plot_peak_iou.py).
@@ -2316,8 +2317,9 @@ class Spec2Pep(pl.LightningModule):
             The spectrum's m/z values as the model sees them (preprocessed,
             zero-padded). Without it the peak overlap is not checked.
         precursor_charge : Optional[int]
-            The spectrum's annotated precursor charge, which caps the
-            fragment charges matched.
+            The spectrum's annotated precursor charge, used for the peak
+            overlap only for a PSM without a charge of its own; each
+            peptide's fragment charges follow its own decoded charge.
 
         Returns
         -------
@@ -2339,14 +2341,15 @@ class Spec2Pep(pl.LightningModule):
                 continue
             seen.add(match.sequence)
             kept.append(match)
+        charges = [m.charge or precursor_charge for m in kept]
         if (
             len(kept) == 2
             and self.chimera_max_peak_iou is not None
             and mz is not None
-            and precursor_charge is not None
+            and all(charges)
         ):
             iou = self._peak_iou(
-                kept[0].sequence, kept[1].sequence, mz, precursor_charge
+                kept[0].sequence, kept[1].sequence, mz, *charges
             )
             if iou > self.chimera_max_peak_iou:
                 # `kept` is in descending score order: drop the second.
@@ -2358,7 +2361,8 @@ class Spec2Pep(pl.LightningModule):
         sequence_a: str,
         sequence_b: str,
         mz: torch.Tensor,
-        precursor_charge: int,
+        charge_a: int,
+        charge_b: Optional[int] = None,
     ) -> float:
         """
         The IoU of the fragment peaks two peptides match in one spectrum.
@@ -2367,10 +2371,10 @@ class Spec2Pep(pl.LightningModule):
         peak once whatever its intensity, and whichever ion of each peptide
         it matched (a b ion of one may be a y ion of the other). Each
         peptide's b and y ions are taken at fragment charges 1 to
-        min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), and a peak is
-        matched within OVERLAP_TOL_PPM of an ion. 0 when no peak is matched
-        by either, or when a peptide has a token without a mass, so the
-        pair is kept.
+        min(OVERLAP_MAX_FRAG_CHARGE, z - 1), z that peptide's own precursor
+        charge, and a peak is matched within OVERLAP_TOL_PPM of an ion. 0
+        when no peak is matched by either, or when a peptide has a token
+        without a mass, so the pair is kept.
 
         Parameters
         ----------
@@ -2378,8 +2382,11 @@ class Spec2Pep(pl.LightningModule):
             The two peptides, as reported (ProForma).
         mz : torch.Tensor
             The spectrum's m/z values, zero-padded.
-        precursor_charge : int
-            The annotated precursor charge.
+        charge_a : int
+            The precursor charge of ``sequence_a``.
+        charge_b : Optional[int]
+            The precursor charge of ``sequence_b``; ``charge_a`` if not
+            given.
 
         Returns
         -------
@@ -2388,14 +2395,20 @@ class Spec2Pep(pl.LightningModule):
         """
         peaks = mz.detach().cpu().double().numpy()
         peaks = np.sort(peaks[peaks > 0])
-        charges = range(
-            1, min(OVERLAP_MAX_FRAG_CHARGE, max(precursor_charge - 1, 1)) + 1
-        )
+        if charge_b is None:
+            charge_b = charge_a
         matched = []
-        for sequence in (sequence_a, sequence_b):
+        for sequence, precursor_charge in (
+            (sequence_a, charge_a),
+            (sequence_b, charge_b),
+        ):
             masses = self._residue_masses(sequence)
             if masses is None:
                 return 0.0
+            charges = range(
+                1,
+                min(OVERLAP_MAX_FRAG_CHARGE, max(precursor_charge - 1, 1)) + 1,
+            )
             prefix = np.cumsum(masses)[:-1]
             neutral = np.concatenate(
                 (prefix, masses.sum() - prefix + H2O_MASS)

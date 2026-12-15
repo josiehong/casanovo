@@ -503,13 +503,13 @@ def test_matching_window_accepts_slots_at_different_charges():
     assert heavy_window is not None and heavy_window[0] == 3
 
 
-def _match(sequence, score):
-    """A PSM with the given sequence and score."""
+def _match(sequence, score, charge=2):
+    """A PSM with the given sequence, score and precursor charge."""
     return psm.PepSpecMatch(
         sequence=sequence,
         spectrum_id=("file", "1"),
         peptide_score=score,
-        charge=2,
+        charge=charge,
         calc_mz=np.nan,
         exp_mz=500.0,
         aa_scores=np.array([score]),
@@ -601,6 +601,33 @@ def test_peak_iou_fragment_charges_follow_precursor_charge():
     mz = _fragment_mzs("PEPTIDEK", charges=(2,))  # doubly charged ions only
     assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 2) == 0.0
     assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3) > 0.5
+
+
+def test_peak_iou_each_peptide_at_its_own_charge():
+    """Each peptide's fragment charges follow its own precursor charge: a
+    2+ peptide is not matched to doubly charged ions."""
+    model = _model()
+    mz = _fragment_mzs("PEPTIDEK", charges=(2,))  # doubly charged ions only
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3, 3) > 0.5
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3, 2) == 0.0
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 2, 3) == 0.0
+
+
+def test_select_chimera_uses_each_match_charge():
+    """The overlap is measured at the decoded charges, not the spectrum's:
+    with doubly charged ions only, a 3+ pair overlaps and loses its second
+    peptide even when the spectrum is annotated 2+, and a 3+/2+ pair does
+    not overlap even when it is annotated 3+."""
+    model = _model(chimera_max_peak_iou=0.2)
+    mz = _fragment_mzs("PEPTIDEK", charges=(2,))
+    kept = model._select_chimera(
+        [_match("PEPTIDEK", 0.9, 3), _match("PEPTIEDK", 0.4, 3)], mz, 2
+    )
+    assert [m.sequence for m in kept] == ["PEPTIDEK"]
+    kept = model._select_chimera(
+        [_match("PEPTIDEK", 0.9, 3), _match("PEPTIEDK", 0.4, 2)], mz, 3
+    )
+    assert [m.sequence for m in kept] == ["PEPTIDEK", "PEPTIEDK"]
 
 
 def test_residue_masses_nterm_first_with_mods():

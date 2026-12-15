@@ -24,12 +24,18 @@ logger = logging.getLogger("casanovo")
 
 # How the peak overlap of a chimeric prediction's two peptides is measured
 # (`_split_prediction`, `chimera_max_peak_iou`): b and y ions at fragment
-# charges 1 to min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), a peak
-# matched within OVERLAP_TOL_PPM of an ion. Fixed rather than configurable, as
-# the 0.2 IoU threshold was chosen with exactly these; the same as the
-# chimeric NAR (chimera-nar-5.2).
+# charges 1 to min(OVERLAP_MAX_FRAG_CHARGE, z - 1), z each peptide's own
+# precursor charge, a peak matched within OVERLAP_TOL_PPM of an ion. Fixed
+# rather than configurable, as the 0.2 IoU threshold was chosen with exactly
+# these; the same as the chimeric NAR (chimera-nar-5.2). The decoder does not
+# give each peptide a charge, so `_assign_charge` picks it: of charges
+# OVERLAP_CHARGES and isotope offsets OVERLAP_ISOTOPES, the one whose m/z is
+# closest to the recorded precursor m/z (the chimeric charge assignment).
 OVERLAP_TOL_PPM = 20.0
 OVERLAP_MAX_FRAG_CHARGE = 2
+OVERLAP_CHARGES = (1, 2, 3, 4)
+OVERLAP_ISOTOPES = (0, 1, 2)
+ISOTOPE_SPACING = 1.00335
 H2O_MASS = 18.010565
 PROTON_MASS = 1.007276
 
@@ -828,6 +834,7 @@ class Spec2Pep(pl.LightningModule):
                 spectrum = (
                     mzs[i],
                     int(precursors[i, 1].item()),
+                    float(precursors[i, 2].item()),
                 )
             for k in range(n_candidates):
                 idx = topk_idx_cpu[i, k].item()
@@ -895,10 +902,11 @@ class Spec2Pep(pl.LightningModule):
             The amino acid scores for ``pred_tokens``, in tokenizer order.
         pep_score : float
             The peptide score of the (whole) prediction.
-        spectrum : Optional[Tuple[torch.Tensor, int]]
+        spectrum : Optional[Tuple[torch.Tensor, int, float]]
             The spectrum's m/z values as the model sees them (preprocessed,
-            zero-padded) and its annotated precursor charge. Without it the
-            peak overlap is not checked.
+            zero-padded), its annotated precursor charge and its precursor
+            m/z, from which each peptide's charge is assigned
+            (`_assign_charge`). Without it the peak overlap is not checked.
 
         Returns
         -------
@@ -965,7 +973,12 @@ class Spec2Pep(pl.LightningModule):
             and self.chimera_max_peak_iou is not None
             and spectrum is not None
         ):
-            iou = self._peak_iou(unique[0][2], unique[1][2], *spectrum)
+            mz, precursor_charge, precursor_mz = spectrum
+            charges = [
+                self._assign_charge(p[2], precursor_mz) or precursor_charge
+                for p in unique
+            ]
+            iou = self._peak_iou(unique[0][2], unique[1][2], mz, *charges)
             if iou > self.chimera_max_peak_iou:
                 # `unique` is in descending score order: drop the second.
                 unique = unique[:1]
@@ -976,7 +989,8 @@ class Spec2Pep(pl.LightningModule):
         sequence_a: str,
         sequence_b: str,
         mz: torch.Tensor,
-        precursor_charge: int,
+        charge_a: int,
+        charge_b: Optional[int] = None,
     ) -> float:
         """
         The IoU of the fragment peaks two peptides match in one spectrum.
@@ -985,10 +999,10 @@ class Spec2Pep(pl.LightningModule):
         peak once whatever its intensity, and whichever ion of each peptide
         it matched (a b ion of one may be a y ion of the other). Each
         peptide's b and y ions are taken at fragment charges 1 to
-        min(OVERLAP_MAX_FRAG_CHARGE, precursor charge - 1), and a peak is
-        matched within OVERLAP_TOL_PPM of an ion. 0 when no peak is matched
-        by either, or when a peptide has a token without a mass, so the
-        pair is kept.
+        min(OVERLAP_MAX_FRAG_CHARGE, z - 1), z that peptide's own precursor
+        charge, and a peak is matched within OVERLAP_TOL_PPM of an ion. 0
+        when no peak is matched by either, or when a peptide has a token
+        without a mass, so the pair is kept.
 
         Parameters
         ----------
@@ -996,8 +1010,11 @@ class Spec2Pep(pl.LightningModule):
             The two peptides, as reported (ProForma).
         mz : torch.Tensor
             The spectrum's m/z values, zero-padded.
-        precursor_charge : int
-            The annotated precursor charge.
+        charge_a : int
+            The precursor charge of ``sequence_a``.
+        charge_b : Optional[int]
+            The precursor charge of ``sequence_b``; ``charge_a`` if not
+            given.
 
         Returns
         -------
@@ -1006,14 +1023,20 @@ class Spec2Pep(pl.LightningModule):
         """
         peaks = mz.detach().cpu().double().numpy()
         peaks = np.sort(peaks[peaks > 0])
-        charges = range(
-            1, min(OVERLAP_MAX_FRAG_CHARGE, max(precursor_charge - 1, 1)) + 1
-        )
+        if charge_b is None:
+            charge_b = charge_a
         matched = []
-        for sequence in (sequence_a, sequence_b):
+        for sequence, precursor_charge in (
+            (sequence_a, charge_a),
+            (sequence_b, charge_b),
+        ):
             masses = self._residue_masses(sequence)
             if masses is None:
                 return 0.0
+            charges = range(
+                1,
+                min(OVERLAP_MAX_FRAG_CHARGE, max(precursor_charge - 1, 1)) + 1,
+            )
             prefix = np.cumsum(masses)[:-1]
             neutral = np.concatenate(
                 (prefix, masses.sum() - prefix + H2O_MASS)
@@ -1029,6 +1052,43 @@ class Spec2Pep(pl.LightningModule):
             )
         union = len(matched[0] | matched[1])
         return len(matched[0] & matched[1]) / union if union else 0.0
+
+    def _assign_charge(
+        self, sequence: str, precursor_mz: float
+    ) -> Optional[int]:
+        """
+        The precursor charge of one peptide of a chimeric prediction.
+
+        Of charges OVERLAP_CHARGES and isotope offsets OVERLAP_ISOTOPES (the
+        recorded precursor that many isotope peaks above the peptide's
+        monoisotopic one), the charge whose theoretical m/z is closest to
+        the recorded precursor m/z.
+
+        Parameters
+        ----------
+        sequence : str
+            The peptide, as reported (ProForma).
+        precursor_mz : float
+            The spectrum's recorded precursor m/z.
+
+        Returns
+        -------
+        Optional[int]
+            The charge; None when a token has no mass or there is no
+            precursor m/z.
+        """
+        masses = self._residue_masses(sequence)
+        if masses is None or not precursor_mz:
+            return None
+        mass = masses.sum() + H2O_MASS
+        return min(
+            (
+                abs((mass + k * ISOTOPE_SPACING) / z + PROTON_MASS - precursor_mz),
+                z,
+            )
+            for z in OVERLAP_CHARGES
+            for k in OVERLAP_ISOTOPES
+        )[1]
 
     def _residue_masses(self, sequence: str) -> Optional[np.ndarray]:
         """

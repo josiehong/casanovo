@@ -297,6 +297,42 @@ def test_peak_iou_fragment_charges_follow_precursor_charge(tiny_config):
     assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3) > 0.5
 
 
+def test_peak_iou_each_peptide_at_its_own_charge(tiny_config):
+    """Each peptide's fragment charges follow its own precursor charge."""
+    model = _chimera_model(tiny_config)
+    mz = _fragment_mzs(model.tokenizer.residues, "PEPTIDEK", charges=(2,))
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3, 3) > 0.5
+    assert model._peak_iou("PEPTIDEK", "PEPTIEDK", mz, 3, 2) == 0.0
+
+
+def test_assign_charge_closest_precursor_mz(tiny_config):
+    """The charge (and isotope offset) whose m/z is closest to the recorded
+    precursor m/z."""
+    model = _chimera_model(tiny_config)
+    residues = model.tokenizer.residues
+    mass = sum(residues[aa] for aa in "PEPTIDEK") + 18.010565
+    for z in (1, 2, 3, 4):
+        for k in (0, 1, 2):
+            mz = (mass + k * 1.00335) / z + 1.007276
+            assert model._assign_charge("PEPTIDEK", mz) == z
+    assert model._assign_charge("PEPTIDEK", 0.0) is None
+
+
+def test_top_peptide_peak_overlap_at_assigned_charges(tiny_config):
+    """The overlap is measured at each peptide's assigned charge, not the
+    spectrum's: with doubly charged ions only and a precursor m/z that
+    makes both variants 3+, the pair overlaps although the spectrum is
+    annotated 2+."""
+    model = _chimera_model(tiny_config, chimera_max_peak_iou=0.2)
+    residues = model.tokenizer.residues
+    mzs = _fragment_mzs(residues, "PEPTIDEK", charges=(2,))[None]
+    mass = sum(residues[aa] for aa in "PEPTIDEK") + 18.010565
+    precursors = torch.tensor([[1000.0, 2.0, mass / 3 + 1.007276]])
+    cache = _chimeric_beam(model, "PEPTIDEK", "PEPTIEDK")
+    preds = next(model._get_top_peptide(*cache, mzs, precursors))
+    assert [seq for _, _, seq in preds] == ["PEPTIDEK"]
+
+
 @pytest.mark.parametrize("reverse", [True, False])
 def test_residue_masses_nterm_first_with_mods(tiny_config, reverse):
     """N-terminus first in either tokenizer order; an N-terminal

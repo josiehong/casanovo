@@ -23,8 +23,9 @@ top_match: 1
 # charge - 1)) are matched to the spectrum's peaks within 20 ppm, and when the
 # IoU of the two sets of matched peaks (by peak count, not intensity) exceeds
 # this value, the lower-scoring peptide is dropped. A peptide that matches no
-# peak gives IoU 0, so both are kept. Empty keeps both peptides whatever their
-# overlap. Read during decoding only; optional in a user config.
+# peak gives IoU 0, so both are kept. 1 keeps both peptides whatever their
+# overlap (an IoU never exceeds 1). Read during decoding only; optional in a
+# user config.
 chimera_max_peak_iou: 0.2
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".

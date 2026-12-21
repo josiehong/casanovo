@@ -383,9 +383,9 @@ def test_residue_masses_nterm_first_with_mods(tiny_config, reverse):
     np.testing.assert_allclose(masses, expected)
 
 
-def test_config_chimera_max_peak_iou_optional_and_empty(tmp_path):
+def test_config_chimera_max_peak_iou_optional(tmp_path):
     """A user config may omit chimera_max_peak_iou (the default 0.2) or
-    leave it empty (off)."""
+    set it to 1 (off)."""
     import yaml
 
     default = yaml.safe_load(Config._default_config.read_text())
@@ -394,9 +394,32 @@ def test_config_chimera_max_peak_iou_optional_and_empty(tmp_path):
     del default["chimera_max_peak_iou"]
     path.write_text(yaml.safe_dump(default))
     assert Config(str(path)).chimera_max_peak_iou == 0.2
-    default["chimera_max_peak_iou"] = None
+    default["chimera_max_peak_iou"] = 1
     path.write_text(yaml.safe_dump(default))
-    assert Config(str(path)).chimera_max_peak_iou is None
+    assert Config(str(path)).chimera_max_peak_iou == 1.0
+
+
+def test_chimera_max_peak_iou_one_keeps_both(tiny_config):
+    """At chimera_max_peak_iou = 1 no pair of peptides is dropped, even
+    when they share every peak (IoU 1)."""
+    model = _chimera_model(tiny_config, chimera_max_peak_iou=1.0)
+    mz = _fragment_mzs(model.tokenizer.residues, "PEPTIDEK")
+    assert model._peak_iou("PEPTIDEK", "PEPTIDEK", mz, 2) == 1.0
+    assert not model._peak_iou("PEPTIDEK", "PEPTIDEK", mz, 2) > 1.0
+
+
+def test_config_empty_option_keeps_default(tmp_path):
+    """An option left empty keeps the packaged default, as in Casanovo
+    v5.2 (an empty max_mods must not reach DB search as None)."""
+    import yaml
+
+    default = yaml.safe_load(Config._default_config.read_text())
+    packaged_max_mods = default["max_mods"]
+    assert packaged_max_mods is not None
+    default["max_mods"] = None
+    path = tmp_path / "user.yaml"
+    path.write_text(yaml.safe_dump(default))
+    assert Config(str(path)).max_mods == packaged_max_mods
 
 
 def test_beam_search_decode_spectrum_level_precursors(

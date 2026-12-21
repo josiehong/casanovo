@@ -52,7 +52,7 @@ n_beams: 1
 precursor_mass_tol: 50 
 
 # Isotopes to consider when comparing predicted and observed precursor m/z's.
-isotope_error_range: [0, 1]
+isotope_error_range: [0, 3]
 
 # Enzyme for in silico digestion, used to generate candidate peptides.
 # See pyteomics.parser.expasy_rules for valid enzymes.

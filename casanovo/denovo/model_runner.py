@@ -563,6 +563,7 @@ class ModelRunner:
             n_beams=self.config.n_beams,
             n_log=self.config.n_log,
             max_charge=self.config.max_charge,
+            isotope_error_range=self.config.isotope_error_range,
             dim_model=self.config.dim_model,
             n_head=self.config.n_head,
             dim_feedforward=self.config.dim_feedforward,
@@ -585,6 +586,7 @@ class ModelRunner:
             max_peptide_len=self.config.max_peptide_len,
             top_match=self.config.top_match,
             chimera_max_peak_iou=self.config.chimera_max_peak_iou,
+            isotope_error_range=self.config.isotope_error_range,
             n_beams=self.config.n_beams,
             n_log=self.config.n_log,
             warmup_iters=self.config.warmup_iters,
@@ -673,6 +675,11 @@ class ModelRunner:
                     "Weights file incompatible with the current version of "
                     "Casanovo."
                 )
+
+        # The checkpoint's max_charge sizes the decoder's charge embedding;
+        # the config's bounds the charges the chimeric charge assignment
+        # enumerates, matching the spectra the data loader keeps.
+        self.model.max_charge = self.config.max_charge
 
         self._validate_vocab_compatibility()
 

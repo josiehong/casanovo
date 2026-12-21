@@ -28,13 +28,12 @@ logger = logging.getLogger("casanovo")
 # precursor charge, a peak matched within OVERLAP_TOL_PPM of an ion. Fixed
 # rather than configurable, as the 0.2 IoU threshold was chosen with exactly
 # these; the same as the chimeric NAR (chimera-nar-5.2). The decoder does not
-# give each peptide a charge, so `_assign_charge` picks it: of charges
-# OVERLAP_CHARGES and isotope offsets OVERLAP_ISOTOPES, the one whose m/z is
-# closest to the recorded precursor m/z (the chimeric charge assignment).
+# give each peptide a charge, so `_assign_charge` picks it: of charges 1 to
+# `max_charge` and isotope offsets in `isotope_error_range` (both from the
+# config), the one whose m/z is closest to the recorded precursor m/z (the
+# chimeric charge assignment).
 OVERLAP_TOL_PPM = 20.0
 OVERLAP_MAX_FRAG_CHARGE = 2
-OVERLAP_CHARGES = (1, 2, 3, 4)
-OVERLAP_ISOTOPES = (0, 1, 2)
 ISOTOPE_SPACING = 1.00335
 H2O_MASS = 18.010565
 PROTON_MASS = 1.007276
@@ -76,7 +75,12 @@ class Spec2Pep(pl.LightningModule):
         Additionally, a dictionary can be used to specify a custom
         collection of amino acids and masses.
     max_charge : int
-        The maximum precursor charge to consider.
+        The maximum precursor charge to consider. Sizes the decoder's
+        charge embedding, and bounds the charges `_assign_charge`
+        enumerates (1 to ``max_charge``).
+    isotope_error_range : Tuple[int, int]
+        The inclusive range of isotope offsets `_assign_charge`
+        enumerates when assigning a chimeric peptide its charge.
     min_peptide_len : int
         The minimum length of predicted peptides.
     n_beams : int
@@ -120,6 +124,7 @@ class Spec2Pep(pl.LightningModule):
         max_peptide_len: int = 100,
         residues: str | Dict[str, float] = "canonical",
         max_charge: int = 5,
+        isotope_error_range: Tuple[int, int] = (0, 1),
         min_peptide_len: int = 6,
         n_beams: int = 1,
         top_match: int = 1,
@@ -189,6 +194,11 @@ class Spec2Pep(pl.LightningModule):
         # Data properties.
         self.max_peptide_len = max_peptide_len
         self.residues = residues
+        self.max_charge = max_charge
+        self.isotope_error_range = (
+            int(isotope_error_range[0]),
+            int(isotope_error_range[1]),
+        )
         self.min_peptide_len = min_peptide_len
         self.n_beams = n_beams
         self.top_match = top_match
@@ -1063,10 +1073,10 @@ class Spec2Pep(pl.LightningModule):
         """
         The precursor charge of one peptide of a chimeric prediction.
 
-        Of charges OVERLAP_CHARGES and isotope offsets OVERLAP_ISOTOPES (the
-        recorded precursor that many isotope peaks above the peptide's
-        monoisotopic one), the charge whose theoretical m/z is closest to
-        the recorded precursor m/z.
+        Of charges 1 to ``max_charge`` and isotope offsets in the inclusive
+        ``isotope_error_range`` (the recorded precursor that many isotope
+        peaks above the peptide's monoisotopic one), the charge whose
+        theoretical m/z is closest to the recorded precursor m/z.
 
         Parameters
         ----------
@@ -1085,13 +1095,14 @@ class Spec2Pep(pl.LightningModule):
         if masses is None or not precursor_mz:
             return None
         mass = masses.sum() + H2O_MASS
+        min_isotope, max_isotope = self.isotope_error_range
         return min(
             (
                 abs((mass + k * ISOTOPE_SPACING) / z + PROTON_MASS - precursor_mz),
                 z,
             )
-            for z in OVERLAP_CHARGES
-            for k in OVERLAP_ISOTOPES
+            for z in range(1, self.max_charge + 1)
+            for k in range(min_isotope, max_isotope + 1)
         )[1]
 
     def _residue_masses(self, sequence: str) -> Optional[np.ndarray]:

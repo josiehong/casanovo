@@ -309,7 +309,9 @@ def test_peak_iou_each_peptide_at_its_own_charge(tiny_config):
 def test_assign_charge_closest_precursor_mz(tiny_config):
     """The charge (and isotope offset) whose m/z is closest to the recorded
     precursor m/z."""
-    model = _chimera_model(tiny_config)
+    model = _chimera_model(
+        tiny_config, max_charge=4, isotope_error_range=(0, 2)
+    )
     residues = model.tokenizer.residues
     mass = sum(residues[aa] for aa in "PEPTIDEK") + 18.010565
     for z in (1, 2, 3, 4):
@@ -317,6 +319,36 @@ def test_assign_charge_closest_precursor_mz(tiny_config):
             mz = (mass + k * 1.00335) / z + 1.007276
             assert model._assign_charge("PEPTIDEK", mz) == z
     assert model._assign_charge("PEPTIDEK", 0.0) is None
+
+
+def test_assign_charge_uses_configured_ranges(tiny_config):
+    """Charges run 1 to max_charge and isotope offsets over the inclusive
+    isotope_error_range, both taken from the config."""
+    config = Config(tiny_config)
+    model = _chimera_model(
+        tiny_config,
+        max_charge=config.max_charge,
+        isotope_error_range=config.isotope_error_range,
+    )
+    assert model.max_charge == config.max_charge
+    assert model.isotope_error_range == tuple(config.isotope_error_range)
+
+    residues = model.tokenizer.residues
+    mass = sum(residues[aa] for aa in "PEPTIDEK") + 18.010565
+
+    # A charge above max_charge is never assigned.
+    model = _chimera_model(tiny_config, max_charge=2)
+    assert model._assign_charge("PEPTIDEK", mass / 3 + 1.007276) == 2
+    model = _chimera_model(tiny_config, max_charge=3)
+    assert model._assign_charge("PEPTIDEK", mass / 3 + 1.007276) == 3
+
+    # Both isotope bounds are inclusive: a single-offset range is
+    # enumerated (an exclusive bound would leave nothing to choose from),
+    # negative offsets included.
+    for k in (-1, 1, 3):
+        model = _chimera_model(tiny_config, isotope_error_range=(k, k))
+        mz = (mass + k * 1.00335) / 2 + 1.007276
+        assert model._assign_charge("PEPTIDEK", mz) == 2
 
 
 def test_top_peptide_peak_overlap_at_assigned_charges(tiny_config):

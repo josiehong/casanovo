@@ -1,3 +1,4 @@
+import depthcharge.tokenizers.peptides
 import numpy as np
 import pytest
 import torch
@@ -364,3 +365,46 @@ def test_config_chimera_max_peak_iou_optional_and_empty(tmp_path):
     default["chimera_max_peak_iou"] = None
     path.write_text(yaml.safe_dump(default))
     assert Config(str(path)).chimera_max_peak_iou is None
+
+
+def test_beam_search_decode_spectrum_level_precursors(
+    tiny_config, monkeypatch
+):
+    """_get_top_peptide gets the (B, 3) precursors, not the beam copy."""
+    config = Config(tiny_config)
+    model = Spec2Pep(
+        n_beams=3,
+        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
+            residues=config.residues
+        ),
+    )
+    model.max_peptide_len = 3
+
+    batch = 2
+    mzs = torch.tensor(
+        [[100.0, 200.0, 300.0], [150.0, 250.0, 350.0]], device=model.device
+    )
+    ints = torch.ones(batch, 3, device=model.device)
+    # Distinct charges, so a beam-expanded tensor indexed by spectrum
+    # gives spectrum 1 the charge of spectrum 0.
+    precursors = torch.tensor(
+        [[469.25364, 2.0, 235.63410], [703.38, 3.0, 235.47]],
+        device=model.device,
+    )
+
+    seen = {}
+    orig_get_top_peptide = model._get_top_peptide
+
+    def spy(cache_tokens, cache_scores, mzs_arg=None, precursors_arg=None):
+        seen["precursors"] = precursors_arg
+        return orig_get_top_peptide(
+            cache_tokens, cache_scores, mzs_arg, precursors_arg
+        )
+
+    monkeypatch.setattr(model, "_get_top_peptide", spy)
+
+    preds = model.beam_search_decode(mzs, ints, precursors)
+
+    assert len(preds) == batch
+    assert seen["precursors"].shape == (batch, 3)
+    assert torch.equal(seen["precursors"], precursors)

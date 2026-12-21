@@ -381,8 +381,11 @@ class Spec2Pep(pl.LightningModule):
         tokens[:, 0, :] = top_indices
         scores[:, :1, :, :] = einops.repeat(pred, "B L V -> B L V S", S=beam)
 
-        # Make all tensors the right shape for decoding.
-        precursors = einops.repeat(precursors, "B L -> (B S) L", S=beam)
+        # Make all tensors the right shape for decoding. Keep the
+        # spectrum-level ``precursors`` for ``_get_top_peptide``.
+        beam_precursors = einops.repeat(
+            precursors, "B L -> (B S) L", S=beam
+        )
         mem_masks = einops.repeat(mem_masks, "B L -> (B S) L", S=beam)
         memories = einops.repeat(memories, "B L V -> (B S) L V", S=beam)
         tokens = einops.rearrange(tokens, "B L S -> (B S) L")
@@ -424,7 +427,7 @@ class Spec2Pep(pl.LightningModule):
                 active_beams = ~finished_beams
                 if torch.any(active_beams):
                     active_tokens = tokens[active_beams, : step + 1]
-                    active_precursors = precursors[active_beams]
+                    active_precursors = beam_precursors[active_beams]
                     active_memories = memories[active_beams]
                     active_mem_masks = mem_masks[active_beams]
 
@@ -449,8 +452,9 @@ class Spec2Pep(pl.LightningModule):
                 if hasattr(self, attr):
                     delattr(self, attr)
 
-        # Return the peptide with the highest confidence score, within
-        # the precursor m/z tolerance if possible.
+        # Return the top-scoring predictions for each spectrum, with
+        # chimeric predictions split and filtered by peak overlap using
+        # each spectrum's own precursor charge and m/z.
         return list(
             self._get_top_peptide(
                 cache_tokens, cache_scores, mzs, precursors

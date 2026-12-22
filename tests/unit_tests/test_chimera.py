@@ -144,7 +144,7 @@ def test_plain_checkpoint_loads_into_chimeric():
     checkpoint possible. It holds because chimeric mode changes an
     activation shape and not a parameter shape: the positional encoding is
     sinusoidal and computed per forward pass, there is no learned
-    per-position query, and `chimera`, `n_decoder_frames` and
+    per-position query, and `chimera`, `decoder_frames` and
     `chimera_split` are plain ints set after the encoder and decoder are
     built. `decoder_frames` is deliberately changed here too, since the
     pretrained single-peptide runs used a different frame budget.
@@ -154,7 +154,7 @@ def test_plain_checkpoint_loads_into_chimeric():
     """
     single = _model(chimera=False, decoder_frames=100)
     chimeric = _model(chimera=True, decoder_frames=120)
-    assert single.n_decoder_frames != chimeric.n_decoder_frames
+    assert single.decoder_frames != chimeric.decoder_frames
 
     state = single.state_dict()
     # strict=True is what Lightning's load_from_checkpoint uses.
@@ -213,7 +213,7 @@ def test_frames_attend_to_each_other(inter_ctc_layers):
 
     with torch.no_grad():
         short, _ = model._forward_step(batch)
-        model.n_decoder_frames = 2 * model.n_decoder_frames
+        model.decoder_frames = 2 * model.decoder_frames
         long, _ = model._forward_step(batch)
 
     shared = short.shape[1]
@@ -247,7 +247,7 @@ def test_decoder_frames_carry_no_token():
     with torch.no_grad():
         model._forward_step(_spectrum_batch())
 
-    assert fed[0].shape[1] == model.n_decoder_frames
+    assert fed[0].shape[1] == model.decoder_frames
     assert (fed[0] == 0).all()
     # padding_idx holds it there, so the frames carry no information and
     # nothing about them trains.
@@ -263,13 +263,13 @@ def test_the_two_slots_split_the_frames_evenly():
     decide that, rather than the peptides.
     """
     single = _model(chimera=False, decoder_frames=40)
-    assert single.n_decoder_frames == 40
+    assert single.decoder_frames == 40
 
     chimeric = _model(chimera=True, decoder_frames=40)
-    assert chimeric.n_decoder_frames == 40
+    assert chimeric.decoder_frames == 40
     # The decoder prepends a global precursor token, so it runs one
     # position wider and slot A carries that position.
-    frames = chimeric.n_decoder_frames + 1
+    frames = chimeric.decoder_frames + 1
     assert chimeric.chimera_split == 21
     assert frames - chimeric.chimera_split == 20
 
@@ -283,7 +283,7 @@ def test_single_loss_matches_builtin_reduction():
     )
     torch.manual_seed(0)
     pred = torch.randn(
-        truth.shape[0], model.n_decoder_frames + 1, model.vocab_size
+        truth.shape[0], model.decoder_frames + 1, model.vocab_size
     )
 
     ours, aux, _ = model._single_loss(pred, [], truth)
@@ -306,7 +306,7 @@ def test_chimera_loss_takes_the_better_assignment():
     truth_a = tokenizer.tokenize(["PEPTIDEK", "LLGGSSAAR"], add_stop=True)
     truth_b = tokenizer.tokenize(["LLGGSSAAR", "PEPTIDEK"], add_stop=True)
     torch.manual_seed(0)
-    pred = torch.randn(2, model.n_decoder_frames + 1, model.vocab_size)
+    pred = torch.randn(2, model.decoder_frames + 1, model.vocab_size)
 
     loss, _, _ = model._chimera_loss(
         pred, [], {"seq": truth_a, "seq_2": truth_b}
@@ -337,7 +337,7 @@ def _one_labelled_peptide(model):
     return (
         model.tokenizer.tokenize(["PEPTIDEK"], add_stop=True),
         torch.zeros((1, 1), dtype=torch.long),
-        torch.randn(1, model.n_decoder_frames + 1, model.vocab_size),
+        torch.randn(1, model.decoder_frames + 1, model.vocab_size),
     )
 
 
@@ -419,9 +419,9 @@ def test_intermediates_reuse_the_final_assignment():
         "seq_2": tokenizer.tokenize(["LLGGSSAAR"], add_stop=True),
     }
     torch.manual_seed(0)
-    pred = torch.randn(1, model.n_decoder_frames + 1, model.vocab_size)
+    pred = torch.randn(1, model.decoder_frames + 1, model.vocab_size)
     intermediates = [
-        torch.randn(1, model.n_decoder_frames + 1, model.vocab_size)
+        torch.randn(1, model.decoder_frames + 1, model.vocab_size)
         for _ in range(2)
     ]
 
@@ -760,7 +760,7 @@ def _mixed_batch(model):
     truth_b = torch.zeros((2, second.shape[1]), dtype=truth_a.dtype)
     truth_b[0] = second[0]
     batch = {"seq": truth_a, "seq_2": truth_b}
-    pred = torch.randn(2, model.n_decoder_frames + 1, model.vocab_size)
+    pred = torch.randn(2, model.decoder_frames + 1, model.vocab_size)
     return batch, pred
 
 
@@ -813,10 +813,13 @@ def test_a_batch_of_one_kind_logs_only_that_kind(monkeypatch):
     model._log_chimeric_split("valid", per_spectrum, batch)
 
     assert logged == ["valid_CTCLoss_single"]
+
+
 def test_the_isolation_window_spans_every_charge():
     """One interval per charge, covering every m/z the window could hold."""
-    model = _model(chimera=True, charge_range=(1, 4),
-                   isolation_window_width=1.6)
+    model = _model(
+        chimera=True, charge_range=(1, 4), isolation_window_width=1.6
+    )
     mz = 600.0
     windows = model._isolation_windows(mz)
     assert [z for z, _, _ in windows] == [1, 2, 3, 4]
@@ -834,12 +837,14 @@ def test_a_peptide_above_the_recorded_precursor_is_accepted():
     isolated ABOVE the recorded m/z is unreachable however many isotopes
     are allowed. About half of the co-isolated ones sit there.
     """
-    model = _model(chimera=True, charge_range=(1, 4),
-                   isolation_window_width=1.6)
+    model = _model(
+        chimera=True, charge_range=(1, 4), isolation_window_width=1.6
+    )
     mz, z = 600.0, 2
     residue_mass = (mz + 0.45 - PROTON_MASS) * z - H2O_MASS
-    assert any(lo <= residue_mass <= hi
-               for _, lo, hi in model._isolation_windows(mz))
+    assert any(
+        lo <= residue_mass <= hi for _, lo, hi in model._isolation_windows(mz)
+    )
     old = model._residue_mass_windows(
         model._precursor_candidates((mz - PROTON_MASS) * z, mz, z)
     )
@@ -848,8 +853,9 @@ def test_a_peptide_above_the_recorded_precursor_is_accepted():
 
 def test_a_mass_outside_every_interval_is_still_rejected():
     """The constraint is looser, not absent."""
-    model = _model(chimera=True, charge_range=(1, 4),
-                   isolation_window_width=1.6)
+    model = _model(
+        chimera=True, charge_range=(1, 4), isolation_window_width=1.6
+    )
     windows = model._isolation_windows(600.0)
     beyond = max(hi for _, _, hi in windows) + 10.0
     assert not any(lo <= beyond <= hi for _, lo, hi in windows)
@@ -859,9 +865,7 @@ def test_without_a_width_every_window_is_unchanged():
     """The regression guard: an unconfigured run decodes exactly as before."""
     model = _model(chimera=True, charge_range=(1, 4))
     mass, mz, z = 1198.0, 600.0, 2
-    old = model._residue_mass_windows(
-        model._precursor_candidates(mass, mz, z)
-    )
+    old = model._residue_mass_windows(model._precursor_candidates(mass, mz, z))
     assert model._slot_windows(mass, mz, z) == old
 
 
@@ -870,11 +874,13 @@ def test_a_chimeric_model_holds_every_slot_to_the_isolation_window():
     is often a third species, and both labels are co-isolated neighbours.
     A single-peptide model keeps the precursor windows."""
     mass, mz, z = 1198.0, 600.0, 2
-    model = _model(chimera=True, charge_range=(1, 4),
-                   isolation_window_width=1.6)
+    model = _model(
+        chimera=True, charge_range=(1, 4), isolation_window_width=1.6
+    )
     assert model._slot_windows(mass, mz, z) == model._isolation_windows(mz)
-    single = _model(chimera=False, charge_range=(1, 4),
-                    isolation_window_width=1.6)
+    single = _model(
+        chimera=False, charge_range=(1, 4), isolation_window_width=1.6
+    )
     assert single._slot_windows(mass, mz, z) == single._residue_mass_windows(
         single._precursor_candidates(mass, mz, z)
     )
@@ -978,7 +984,7 @@ def test_residue_confidence_is_a_weighted_mean_of_its_own_frames():
     target = _tokens(model.tokenizer, "PEK") + [model.stop_token]
     log_probs = torch.randn(12, model.vocab_size).log_softmax(-1)
 
-    got = model._ctc_marginals(log_probs, target)
+    (got,) = model._ctc_marginals(log_probs.unsqueeze(0), [target])
 
     assert len(got) == len(target)
     probs = log_probs.exp()
@@ -1003,15 +1009,18 @@ def test_a_peptide_that_misses_every_window_keeps_its_score(monkeypatch):
     # and PMC gives up, leaving the greedy peptide behind.
     precursors = precursors.clone()
     precursors[:, 0] = 50_000.0
-    logits = torch.zeros(1, model.n_decoder_frames + 1, model.vocab_size)
+    logits = torch.zeros(1, model.decoder_frames + 1, model.vocab_size)
     idx = model.tokenizer.index
     for frame, token in enumerate([idx["K"], idx["A"], idx["E"]]):
         logits[:, frame, token] = 5.0
 
     (decoded,) = model._decode_frames(logits, precursors)
-    assert model._matching_window(
-        decoded.tokens, 50_000.0, precursors[0, 2].item(), 2
-    ) is None, "an unreachable precursor cannot be matched"
+    assert (
+        model._matching_window(
+            decoded.tokens, 50_000.0, precursors[0, 2].item(), 2
+        )
+        is None
+    ), "an unreachable precursor cannot be matched"
 
     monkeypatch.setattr(model, "_forward_step", lambda b: (logits, None))
     monkeypatch.setattr(
@@ -1062,15 +1071,20 @@ def test_the_mass_search_may_emit_one_stop_and_only_one():
     """
     model = _model()
     stop = model.stop_token
-    assert model.token_masses[stop].item() == 0.0, (
-        "the stop must carry no mass"
-    )
+    assert (
+        model.token_masses[stop].item() == 0.0
+    ), "the stop must carry no mass"
 
     resolution, n_bins, zero_bin = 0.01, 64, 8
     device = model.token_masses.device
-    emit_idx, delta_idx, _, emit_pinned, deltas = model._pmc_alphabet(
-        model.vocab_size, 5_000.0, resolution, device
-    )
+    (
+        emit_idx,
+        delta_idx,
+        _,
+        emit_pinned,
+        emit_is_stop,
+        deltas,
+    ) = model._pmc_alphabet(model.vocab_size, 5_000.0, resolution, device)
     emit_tokens = [int(c) for c in emit_idx]
 
     assert stop in deltas, "the stop must be emittable"
@@ -1087,12 +1101,12 @@ def test_the_mass_search_may_emit_one_stop_and_only_one():
 
     row = emit_tokens.index(stop)
     targets = [int(b) for b in bins[valid[row]]]
-    assert targets == [zero_bin + 1], (
-        "the stop must have exactly one legal target, one bin along"
-    )
-    assert int(src_bins[row, zero_bin + 1]) == zero_bin, (
-        "and it must be reachable only from the zero-mass bin"
-    )
+    assert targets == [
+        zero_bin + 1
+    ], "the stop must have exactly one legal target, one bin along"
+    assert (
+        int(src_bins[row, zero_bin + 1]) == zero_bin
+    ), "and it must be reachable only from the zero-mass bin"
 
 
 def test_the_mass_search_needs_a_reversed_tokenizer(caplog):
@@ -1117,7 +1131,7 @@ def test_the_mass_search_needs_a_reversed_tokenizer(caplog):
     model = _model(tokenizer=forward)
     assert not model.tokenizer.reverse
 
-    logits = torch.zeros(model.n_decoder_frames + 1, model.vocab_size)
+    logits = torch.zeros(model.decoder_frames + 1, model.vocab_size)
     with caplog.at_level("WARNING"):
         assert model._pmc_decode(logits, 500.0) is None
     assert "reversed tokenizer" in caplog.text
@@ -1127,3 +1141,62 @@ def test_the_mass_search_needs_a_reversed_tokenizer(caplog):
     with caplog.at_level("WARNING"):
         assert model._pmc_decode(logits, 500.0) is None
     assert "reversed tokenizer" not in caplog.text
+
+
+def test_pmc_decode_recovers_a_wrong_annotated_charge():
+    """A wrong annotated charge is recoverable via ``charge_range``.
+
+    Ported from the unit tests upstream split up: the mass search runs
+    per slot, so this holds for a single-peptide model too, and that is
+    the simpler case to state it in.
+    """
+    model = _model(chimera=False)
+    tokenizer = model.tokenizer
+    idx = tokenizer.index
+    aa_k, aa_g, aa_a, aa_e = idx["K"], idx["G"], idx["A"], idx["E"]
+
+    logits = torch.full((4, model.vocab_size), -10.0)
+    logits[0, aa_k] = 5.0
+    logits[1, aa_g] = 5.0
+    logits[1, aa_a] = 4.9
+    logits[2, aa_e] = 5.0
+    logits[3, model.blank_token] = 5.0
+
+    masses = model.token_masses
+    true_mass = (masses[aa_k] + masses[aa_a] + masses[aa_e]).item() + H2O_MASS
+    # The spectrum is really 2+, but is annotated 3+. The m/z is the one
+    # the instrument observed; the neutral mass implied by the wrong
+    # charge is not the peptide's.
+    true_charge, annotated_charge = 2, 3
+    precursor_mz = true_mass / true_charge + PROTON_MASS
+    wrong_mass = (precursor_mz - PROTON_MASS) * annotated_charge
+    assert not model._fits_precursor_mass([aa_k, aa_a, aa_e], wrong_mass)
+
+    # Trusting the annotation (the default), the peptide is unreachable.
+    assert model.charge_range is None
+    assert (
+        model._pmc_decode(logits, wrong_mass, precursor_mz, annotated_charge)
+        is None
+    )
+
+    # Allowing 2-6 recovers it, and reports the charge it matched under
+    # rather than the annotated one.
+    model.charge_range = (2, 6)
+    decoded = model._pmc_decode(
+        logits, wrong_mass, precursor_mz, annotated_charge
+    )
+    assert decoded.tokens == [aa_k, aa_a, aa_e]
+    assert len(decoded.scores) == len(decoded.tokens)
+    assert decoded.charge == true_charge
+
+    # A range that excludes the true charge does not.
+    model.charge_range = (4, 6)
+    assert (
+        model._pmc_decode(logits, wrong_mass, precursor_mz, annotated_charge)
+        is None
+    )
+
+    # Without an m/z there is nothing to recompute the mass from, so the
+    # range is inert and the annotated charge stands.
+    model.charge_range = (2, 6)
+    assert model._pmc_decode(logits, wrong_mass) is None

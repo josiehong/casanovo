@@ -77,12 +77,6 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         # Override the output layer with one class beyond the token
         # embeddings (which include padding at index 0): the last index
         # serves as the dedicated CTC blank class.
-        #
-        # The blank gets no embedding row of its own. Every frame is fed
-        # token id 0, whose row `padding_idx` holds frozen at zero, so the
-        # frames carry no token information and position alone tells them
-        # apart. A trainable row here would add one vector shared by every
-        # frame, which cannot say anything frame-specific.
         self.final = torch.nn.Linear(
             d_model, self.token_encoder.num_embeddings + 1
         )
@@ -121,26 +115,24 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         output layer the model already has, and that prediction carries an
         auxiliary CTC loss during training. The score is not fed back into
         the stack, so the layers below are supervised without changing what
-        the layers above receive, and inference is unaffected.
+        the layers above receive, and what a spectrum decodes to is
+        unaffected. Inference still runs this method and scores those
+        layers, for predictions nothing reads.
 
         This has to open up the layer stack rather than call
-        ``transformer_decoder`` in one shot, so it prepares its input with
-        ``_prepare_frames`` as ``embed`` does. No key padding mask goes
-        with it: this path decodes de novo, where every frame is a real
-        slot. A database search, whose tokens are padded sequences, goes
-        through ``embed`` instead.
+        ``transformer_decoder`` in one shot, so it prepares the frames
+        itself with ``_prepare_frames``.
 
         Returns
         -------
         scores : torch.Tensor of shape (batch, len_seq, n_tokens)
             The final-layer scores, identical in meaning to ``forward``.
         intermediates : list of torch.Tensor
-            One score tensor per scored layer, for the auxiliary CTC
-            losses. Empty when intermediate CTC is off, in which case
+            One score tensor per layer in ``inter_ctc_layers``, for the
+            auxiliary CTC losses. Empty when the list is, in which case
             the scores match ``forward`` exactly.
         """
         encoded, tgt_mask = self._prepare_frames(tokens, *args, **kwargs)
-
         intermediates = []
         for depth, layer in enumerate(self.transformer_decoder.layers, 1):
             encoded = layer(
@@ -200,18 +192,24 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         """
         Encode the decoder frames and build the all-False target mask.
 
-        The mask lets every frame see every other frame. It is built here,
-        in one place, because ``embed`` and ``forward_with_intermediates``
-        both need it and a second copy could drift from the first.
+        The mask lets every frame see every other frame. No key padding
+        mask goes with it: the superclass infers padding as
+        ``encoded.sum(axis=2) == 0``, and every frame here is fed token
+        id 0, ``padding_idx``, whose embedding is zero. That marked every
+        frame as padding, so no frame could attend to another, when none
+        of them is padding.
         """
         if tokens is None:
-            tokens = torch.tensor([[]]).to(self.device)
-
+            # No frames, only the precursor token: one empty row per
+            # spectrum.
+            precursors = args[0] if args else kwargs["precursors"]
+            tokens = torch.empty(
+                (precursors.shape[0], 0), dtype=torch.long, device=self.device
+            )
         encoded = self.token_encoder(tokens)
         global_token = self.global_token_hook(tokens, *args, **kwargs)
         encoded = torch.cat([global_token[:, None, :], encoded], dim=1)
         encoded = self.positional_encoder(encoded)
-
         length = encoded.shape[1]
         tgt_mask = torch.zeros(
             (length, length), dtype=torch.bool, device=encoded.device
@@ -232,18 +230,16 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         """
         Embed the decoder frames with full, non-causal attention.
 
-        Reimplements the superclass rather than delegating to it, so that
-        no key padding mask reaches the layers unless a caller asks for
-        one. The superclass infers padding as ``encoded.sum(axis=2) == 0``,
-        which marks every de novo frame as padding, since all of them are
-        fed token id 0 and that row embeds to zero. No frame there is
-        padding, and nothing in the values can say so: a database search
-        pads with token 0 as well. Only the caller knows which case it is.
+        Reimplements the superclass rather than delegating to it, so
+        that no key padding mask reaches the layers unless a caller asks
+        for one (see ``_prepare_frames``).
 
         ``tgt_key_padding_mask`` marks padding in ``tokens``, and the
-        precursor token's column is prepended here so callers need not.
-        Leave it None to decode de novo; pass ``tokens == padding_idx``
-        when the tokens are real sequences padded to a common length.
+        precursor token is prepended here so callers need not. Leave it
+        None to decode de novo, where every frame is a real slot; pass
+        ``tokens == padding_idx`` when the tokens are real sequences
+        padded to a common length, as in a database search. Nothing can
+        infer which case applies, since both pad with token 0.
         """
         encoded, full_mask = self._prepare_frames(tokens, *args, **kwargs)
         if tgt_key_padding_mask is not None:
@@ -259,7 +255,6 @@ class PeptideDecoder(AnalyteTransformerDecoder):
                 ],
                 dim=1,
             )
-
         return self.transformer_decoder(
             tgt=encoded,
             memory=memory,

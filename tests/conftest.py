@@ -1,10 +1,59 @@
 """Fixtures used for testing."""
 
+import logging
+
 import numpy as np
 import psims
 import pytest
 import yaml
 from pyteomics.mass import calculate_mass, fast_mass, std_aa_mass
+
+
+@pytest.fixture(autouse=True)
+def restore_logging():
+    """Restore the global logging state after each test.
+
+    `setup_logging` changes logger levels, adds handlers, and turns on warning
+    capture, which would otherwise leak into later tests.
+    """
+    root_logger = logging.getLogger()
+    handlers = root_logger.handlers[:]
+    setup_loggers = [
+        logging.getLogger("depthcharge"),
+        logging.getLogger("fsspec"),
+        logging.getLogger("github"),
+        logging.getLogger("h5py"),
+        logging.getLogger("numba"),
+        logging.getLogger("pytorch_lightning"),
+        logging.getLogger("torch"),
+        logging.getLogger("urllib3"),
+    ]
+    levels = {
+        logger: logger.level
+        for logger in [
+            root_logger,
+            *root_logger.manager.loggerDict.values(),
+            *setup_loggers,
+        ]
+        if isinstance(logger, logging.Logger)
+    }
+    yield
+    for handler in root_logger.handlers[:]:
+        if handler not in handlers:
+            root_logger.removeHandler(handler)
+            handler.close()
+    for logger, level in levels.items():
+        if logger.level != level:
+            logger.setLevel(level)
+    # Loggers created during the test go back to their default level.
+    for logger in root_logger.manager.loggerDict.values():
+        if (
+            isinstance(logger, logging.Logger)
+            and logger not in levels
+            and logger.level != logging.NOTSET
+        ):
+            logger.setLevel(logging.NOTSET)
+    logging.captureWarnings(False)
 
 
 @pytest.fixture
@@ -365,6 +414,8 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
         "min_peptide_len": 6,
         "max_peptide_len": 100,
         "decoder_frames": 100,
+        # n_layers is 1 here, so no layer qualifies whatever this says.
+        "inter_ctc_layers": [],
         # Off by default so these tests keep covering the single-peptide
         # model. The chimeric path has its own config and tests.
         "chimera": False,
@@ -403,11 +454,13 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
         "n_layers": 1,
         "dropout": 0.0,
         "dim_intensity": None,
+        "muon_lr": 0.002,
+        "muon_momentum": 0.95,
+        "inter_ctc_weight": 0.5,
         "warmup_iters": 1,
         "cosine_schedule_period_iters": 600,
         "learning_rate": 5e-4,
         "weight_decay": 1e-5,
-        "train_label_smoothing": 0.01,
         "train_batch_size": 32,
         "max_epochs": 300,
         "shuffle": False,
@@ -419,6 +472,7 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
         "gradient_clip_algorithm": "norm",
         "precision": "32-true",
         "replace_isoleucine_with_leucine": True,
+        "replace_n_and_q_deamidated_with_d_and_e": False,
         "massivekb_tokenizer": True,
         "residues": {
             "G": 57.021464,
@@ -449,7 +503,7 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
             "[Acetyl]-": 42.010565,
             "[Carbamyl]-": 43.005814,
             "[Ammonia-loss]-": -17.026549,
-            "[+25.980265]-": 25.980265,
+            "[+25.980265]-": 25.979265,
         },
         "new_token_init": {},
     }

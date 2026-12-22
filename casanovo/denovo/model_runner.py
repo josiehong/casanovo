@@ -3,6 +3,7 @@ model."""
 
 import glob
 import logging
+import math
 import os
 import tempfile
 import warnings
@@ -11,6 +12,7 @@ from typing import Iterable, List, Optional, Sequence, Union
 
 import lightning.pytorch as pl
 import lightning.pytorch.loggers
+import numpy as np
 import torch
 from depthcharge.tokenizers import PeptideTokenizer
 from depthcharge.tokenizers.peptides import MskbPeptideTokenizer
@@ -23,7 +25,11 @@ from ..config import Config
 from ..data import db_utils, ms_io
 from ..denovo.chimera import ChimeraTokenizer, MskbChimeraTokenizer
 from ..denovo.dataloaders import DeNovoDataModule
-from ..denovo.evaluate import aa_match_batch, aa_match_metrics
+from ..denovo.evaluate import (
+    aa_match_batch,
+    aa_match_metrics,
+    precision_coverage,
+)
 from ..denovo.model import DbSpec2Pep, Spec2Pep
 
 logger = logging.getLogger("casanovo")
@@ -41,7 +47,6 @@ _TRAINING_HPARAMS = (
     "muon_momentum",
     "inter_ctc_layers",
     "inter_ctc_weight",
-    "train_label_smoothing",
 )
 
 
@@ -88,6 +93,7 @@ class ModelRunner:
         self.model = None
         self.loaders = None
         self.writer = None
+        self.average_precision = None
 
         if output_dir is None:
             self.callbacks = []
@@ -162,7 +168,7 @@ class ModelRunner:
             config_filename=self.config.file,
         )
         self.writer.set_database(str(fasta_path))
-        self.initialize_trainer(train=True)
+        self.initialize_trainer(train=True, enable_progress_bar=False)
         self.initialize_tokenizer()
         self.initialize_model(train=False, db_search=True)
         self.model.out_writer = self.writer
@@ -271,10 +277,14 @@ class ModelRunner:
 
     def log_metrics(self, test_dataloader: DataLoader) -> None:
         """
-        Log peptide precision and amino acid precision.
+        Log peptide and amino acid precision, and average precision.
 
-        Calculate and log peptide precision and amino acid precision
-        based off of model predictions and spectrum annotations.
+        Calculate and log the peptide precision, amino acid precision,
+        and amino acid recall based off of model predictions and spectrum
+        annotations. In evaluation mode the ground truth sequence and the
+        precision and coverage at each prediction are attached to the PSMs
+        for export as additional mzTab columns, and the average precision
+        is stored for the end-of-run report.
 
         Parameters
         ----------
@@ -283,6 +293,7 @@ class ModelRunner:
             model predictions.
         """
         pred_seqs, true_seqs, pred_i = [], [], 0
+        psms, scores = [], []
 
         for batch in test_dataloader:
             for peak_file, scan_id, true_seq in zip(
@@ -301,13 +312,50 @@ class ModelRunner:
                         curr_pred = curr_pred[::-1]
 
                     pred_seqs.append(curr_pred)
+                    psms.append(self.writer.psms[pred_i])
+                    scores.append(self.writer.psms[pred_i].peptide_score)
                     pred_i += 1
                 else:
                     pred_seqs.append(None)
+                    psms.append(None)
+                    scores.append(None)
 
-        aa_precision, aa_recall, pep_precision = aa_match_metrics(
-            *aa_match_batch(true_seqs, pred_seqs, self.tokenizer.residues)
+        aa_matches_batch, n_aa_true, n_aa_pred = aa_match_batch(
+            true_seqs, pred_seqs, self.tokenizer.residues
         )
+        aa_precision, aa_recall, pep_precision = aa_match_metrics(
+            aa_matches_batch, n_aa_true, n_aa_pred
+        )
+        pep_matches = [match[1] for match in aa_matches_batch]
+
+        # Rank scored predictions to build the precision-coverage curve and
+        # attach the ground truth, precision, and coverage to each PSM so
+        # they can be exported as additional mzTab columns.
+        scored = [
+            i
+            for i, score in enumerate(scores)
+            if score is not None and not math.isnan(score)
+        ]
+        self.average_precision = 0.0
+        if scored:
+            order, coverage, precision = precision_coverage(
+                [scores[i] for i in scored],
+                [pep_matches[i] for i in scored],
+                len(true_seqs),
+            )
+            # Average precision is the area under the precision-coverage
+            # curve: the precision at each rank weighted by its coverage
+            # increment (1 / n_spectra).
+            self.average_precision = float(
+                np.sum(precision * np.diff(np.r_[0.0, coverage]))
+            )
+            for rank, scored_idx in enumerate(order):
+                i = scored[scored_idx]
+                psms[i].ground_truth_sequence = (
+                    "".join(true_seqs[i]) if true_seqs[i] else ""
+                )
+                psms[i].precision = float(precision[rank])
+                psms[i].coverage = float(coverage[rank])
 
         if self.config["top_match"] > 1:
             logger.warning(
@@ -363,6 +411,27 @@ class ModelRunner:
 
         try:
             self.loaders.setup(stage="test", annotated=evaluate)
+        except StopIteration as e:
+            # Raised by depthcharge when every spectrum was skipped.
+            if evaluate:
+                error_message = (
+                    "No annotated spectra could be read from the input peak "
+                    "files. This happens when a peak file is unannotated, or "
+                    "when every spectrum was skipped for another reason "
+                    "(invalid precursor charge, too few peaks, ...). See the "
+                    "preceding 'Skipped N spectra' warning for the last error "
+                    "that was encountered."
+                )
+                logger.error(error_message)
+                raise TypeError(error_message) from e
+
+            error_message = (
+                "No valid spectra could be read from the input peak files. "
+                "See the preceding 'Skipped N spectra' warning for the last "
+                "error that was encountered."
+            )
+            logger.error(error_message)
+            raise ValueError(error_message) from e
         except (KeyError, OSError, TypeError) as e:
             if evaluate:
                 error_message = (
@@ -384,7 +453,9 @@ class ModelRunner:
         if evaluate:
             self.log_metrics(predict_dataloader)
 
-    def initialize_trainer(self, train: bool) -> None:
+    def initialize_trainer(
+        self, train: bool, *, enable_progress_bar: bool = True
+    ) -> None:
         """
         Initialize the Pytorch Lightning Trainer.
 
@@ -393,6 +464,9 @@ class ModelRunner:
         train : bool
             Determines whether to set the trainer up for model training
             or evaluation / inference.
+        enable_progress_bar : bool
+            Whether to show Lightning's progress bar. Disabled for database
+            search, which shows its own "Scoring candidates" bar.
         """
         trainer_cfg = dict(
             accelerator=self.config.accelerator,
@@ -400,6 +474,7 @@ class ModelRunner:
             enable_checkpointing=False,
             precision=self.config.precision,
             logger=False,
+            enable_progress_bar=enable_progress_bar,
         )
 
         if train:
@@ -451,16 +526,21 @@ class ModelRunner:
                             ),
                         )
 
+            # A float val_check_interval requires an epoch-based cadence.
+            val_check_interval = self.config.val_check_interval
+            check_val_every_n_epoch = (
+                1 if isinstance(val_check_interval, float) else None
+            )
             additional_cfg = dict(
                 devices=devices,
-                val_check_interval=self.config.val_check_interval,
+                val_check_interval=val_check_interval,
                 max_epochs=self.config.max_epochs,
                 num_sanity_val_steps=self.config.num_sanity_val_steps,
                 accumulate_grad_batches=self.config.accumulate_grad_batches,
                 gradient_clip_val=self.config.gradient_clip_val,
                 gradient_clip_algorithm=self.config.gradient_clip_algorithm,
                 callbacks=self.callbacks,
-                check_val_every_n_epoch=None,
+                check_val_every_n_epoch=check_val_every_n_epoch,
                 enable_checkpointing=True,
                 logger=loggers,
                 strategy=self._get_strategy(),
@@ -489,6 +569,7 @@ class ModelRunner:
         self.tokenizer = tokenizer_clss(
             residues=self.config.residues,
             replace_isoleucine_with_leucine=self.config.replace_isoleucine_with_leucine,
+            replace_n_and_q_deamidated_with_d_and_e=self.config.replace_n_and_q_deamidated_with_d_and_e,
             reverse=True,
             start_token=None,
             stop_token="$",
@@ -540,7 +621,6 @@ class ModelRunner:
             muon_momentum=self.config.muon_momentum,
             inter_ctc_layers=self.config.inter_ctc_layers,
             inter_ctc_weight=self.config.inter_ctc_weight,
-            train_label_smoothing=self.config.train_label_smoothing,
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
             tokenizer=tokenizer,
@@ -570,7 +650,6 @@ class ModelRunner:
             muon_momentum=self.config.muon_momentum,
             inter_ctc_layers=self.config.inter_ctc_layers,
             inter_ctc_weight=self.config.inter_ctc_weight,
-            train_label_smoothing=self.config.train_label_smoothing,
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
         )
@@ -627,6 +706,7 @@ class ModelRunner:
             # (upstream #636; written for the AR decoder's token_encoder and
             # final layers)
             self._remap_decoder_vocab(ckpt_tokenizer, tokenizer)
+            self.model._init_tokenizer_state()
 
             checkpoint_params = set(model_params.keys()) - set(
                 loaded_model_params.keys()
@@ -663,8 +743,16 @@ class ModelRunner:
                 ckpt_tokenizer = self.model.hparams.get("tokenizer")
                 self.model.tokenizer = tokenizer
                 self._remap_decoder_vocab(ckpt_tokenizer, tokenizer)
+                self.model._init_tokenizer_state()
 
             except RuntimeError:
+                if _is_autoregressive_checkpoint(self.model_filename):
+                    raise RuntimeError(
+                        "Weights file is from autoregressive Casanovo: its "
+                        "output layer has no CTC blank row. This version "
+                        "decodes non-autoregressively and needs weights "
+                        "trained with it; pass them with --model."
+                    )
                 raise RuntimeError(
                     "Weights file incompatible with the current version of "
                     "Casanovo."
@@ -884,20 +972,6 @@ class ModelRunner:
         new_set = set(new_vocab)
         if ckpt_set == new_set:
             return
-        # The rows below are remapped as for the autoregressive decoder. The
-        # CTC decoder also carries the blank in its last output row, and the
-        # stop token and the mass table follow the token ids, so remapping it
-        # takes more than this (Noble-Lab non-autoregressive-5.0 does it).
-        # Refuse rather than build a model whose blank is a residue. A
-        # ValueError, as upstream's vocabulary errors: initialize_model
-        # retries the load on RuntimeError (NotImplementedError included).
-        raise ValueError(
-            "The checkpoint's vocabulary differs from the config's: "
-            f"added {sorted(new_set - ckpt_set)}, dropped "
-            f"{sorted(ckpt_set - new_set)}. Extending or shrinking the "
-            "vocabulary is not supported for the CTC decoder; use the "
-            "residues the checkpoint was trained with."
-        )
 
         # Identify which tokens are added or removed relative to the checkpoint.
         new_tokens = new_set - ckpt_set
@@ -965,27 +1039,68 @@ class ModelRunner:
         decoder.token_encoder.weight.data.copy_(new_emb)
 
         # Replace the output projection (vector -> logit per token).
+        # It has one row beyond the embedding: the CTC blank, last, which
+        # belongs to no token and is carried over unchanged.
         # Capture bias BEFORE replacing the layer to avoid reading
         # the new (zero-initialized) bias instead of the checkpoint bias.
+        def _remap_output(old: torch.Tensor) -> torch.Tensor:
+            return torch.cat([_remap_rows(old), old[-1:]])
+
         old_w = decoder.final.weight.data
         old_b = (
             decoder.final.bias.data.clone()
             if decoder.final.bias is not None
             else None
         )
-        new_w = _remap_rows(old_w)
+        new_w = _remap_output(old_w)
         decoder.final = torch.nn.Linear(
-            old_w.shape[1], new_n_tokens, bias=old_b is not None
+            old_w.shape[1], new_n_tokens + 1, bias=old_b is not None
         ).to(old_w.device)
         decoder.final.weight.data.copy_(new_w)
         if old_b is not None:
-            decoder.final.bias.data.copy_(_remap_rows(old_b))
+            decoder.final.bias.data.copy_(_remap_output(old_b))
 
         # Keep vocab_size and the checkpoint's hyperparameter record in sync
         # with the new layers so downstream comparisons and checkpoint saves
         # see the updated vocabulary.
-        self.model.vocab_size = new_n_tokens
+        self.model.vocab_size = new_n_tokens + 1
+        self.model.blank_token = self.model.vocab_size - 1
+        self.model.ctc_loss = torch.nn.CTCLoss(
+            blank=self.model.blank_token, zero_infinity=True
+        )
+        self.model.ctc_loss_per_seq = torch.nn.CTCLoss(
+            blank=self.model.blank_token, reduction="none", zero_infinity=True
+        )
         self.model.hparams["tokenizer"] = new_tokenizer
+
+
+def _is_autoregressive_checkpoint(model_filename: str) -> bool:
+    """
+    Check whether a checkpoint has the autoregressive decoder layout.
+
+    The autoregressive output layer has one row per embedding row. The
+    CTC output layer has one more, for the blank.
+
+    Parameters
+    ----------
+    model_filename : str
+        The checkpoint file.
+
+    Returns
+    -------
+    bool
+        True if the output layer and the token embedding have the same
+        number of rows.
+    """
+    try:
+        state = torch.load(
+            model_filename, map_location="cpu", weights_only=False
+        )["state_dict"]
+        n_out = state["decoder.final.weight"].shape[0]
+        n_emb = state["decoder.token_encoder.weight"].shape[0]
+    except Exception:
+        return False
+    return n_out == n_emb
 
 
 def _get_peak_filenames(

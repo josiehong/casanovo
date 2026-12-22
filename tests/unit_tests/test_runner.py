@@ -130,7 +130,9 @@ def test_initialize_model(tmp_path, mgf_small):
         runner.initialize_model(train=False)
 
 
-def test_db_search_no_model_raises(tiny_config_db, mgf_small, tiny_fasta_file):
+def test_db_search_no_model_raises(
+    tiny_config_db, mgf_small, tiny_fasta_file, tmp_path
+):
     """DB search must require an explicit model file."""
     config = Config(tiny_config_db)
     with (
@@ -139,7 +141,11 @@ def test_db_search_no_model_raises(tiny_config_db, mgf_small, tiny_fasta_file):
             ValueError, match="A model file must be provided for DB search"
         ),
     ):
-        runner.db_search((str(mgf_small),), str(tiny_fasta_file), "test.mztab")
+        runner.db_search(
+            (str(mgf_small),),
+            str(tiny_fasta_file),
+            str(tmp_path / "test.mztab"),
+        )
 
 
 def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
@@ -157,6 +163,7 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
     # Try changing model arch:
     other_config = Config(tiny_config)
     other_config.n_layers = 50  # lol
+    other_config.inter_ctc_layers = [1]
     other_config.n_beams = 12
     other_config.cosine_schedule_period_iters = 2
     with torch.device("meta"):
@@ -168,6 +175,7 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
 
     obs_layers = runner.model.encoder.transformer_encoder.num_layers
     assert obs_layers == 1  # Match the original arch.
+    assert runner.model.inter_ctc_layers == ()  # Match the original arch.
     assert runner.model.n_beams == 12  # Match the config
     assert runner.model.cosine_schedule_period_iters == 2  # Match the config
     assert next(runner.model.parameters()).device == torch.device("meta")
@@ -316,6 +324,27 @@ def test_save_final_model(tmp_path, mgf_small, tiny_config):
     assert validation_file.exists()
 
 
+def test_val_check_interval_float(tmp_path, tiny_config):
+    """A float val_check_interval builds a valid trainer (#627)."""
+    config = Config(tiny_config)
+
+    config.val_check_interval = 0.5
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.val_check_interval == 0.5
+        assert runner.trainer.check_val_every_n_epoch == 1
+
+    config.val_check_interval = 50
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.val_check_interval == 50
+        assert runner.trainer.check_val_every_n_epoch is None
+
+
 def test_evaluate_success(tmp_path, mgf_small, tiny_config):
     """Test successful model evaluation with annotated peak files."""
     config = Config(tiny_config)
@@ -338,17 +367,11 @@ def test_evaluate_success(tmp_path, mgf_small, tiny_config):
 
 
 @pytest.mark.parametrize(
-    "input_files, expect_match",
+    "input_files, expect_error",
     [
+        pytest.param(["mzml_small"], True, id="mzml_only"),
         pytest.param(
-            ["mzml_small"],
-            False,
-            id="mzml_only",
-        ),
-        pytest.param(
-            ["mgf_small_unannotated"],
-            True,
-            id="unannotated_mgf_only",
+            ["mgf_small_unannotated"], True, id="unannotated_mgf_only"
         ),
         pytest.param(
             ["mgf_small_unannotated", "mzml_small"],
@@ -356,24 +379,22 @@ def test_evaluate_success(tmp_path, mgf_small, tiny_config):
             id="unannotated_mgf_and_mzml",
         ),
         pytest.param(
-            ["mgf_small", "mzml_small"],
-            False,
-            id="annotated_mgf_and_mzml",
+            ["improperly_annotated_file"],
+            True,
+            id="improperly_annotated_mgf_missing_seq",
+        ),
+        pytest.param(
+            ["mgf_small", "mzml_small"], False, id="annotated_mgf_and_mzml"
         ),
         pytest.param(
             ["mgf_small", "mgf_small_unannotated"],
-            True,
+            False,
             id="annotated_and_unannotated_mgf",
         ),
         pytest.param(
             ["mgf_small", "mgf_small_unannotated", "mzml_small"],
-            True,
+            False,
             id="annotated_unannotated_and_mzml",
-        ),
-        pytest.param(
-            ["improperly_annotated_file"],
-            True,
-            id="improperly_annotated_mgf_missing_seq",
         ),
     ],
 )
@@ -384,13 +405,15 @@ def test_evaluate_failure_cases(
     mgf_small_unannotated,
     tiny_config,
     input_files,
-    expect_match,
+    expect_error,
 ):
-    """Test all evaluation failure modes."""
+    """Test evaluation with unannotated peak files.
+
+    Evaluation fails if no annotated spectra remain, and otherwise skips the
+    unannotated spectra with a warning.
+    """
     exception_string = (
-        "Error creating annotated spectrum dataloaders. This may "
-        "be the result of having an unannotated peak file present "
-        "in the validation peak file path list."
+        "No annotated spectra could be read from the input peak files."
     )
 
     config = Config(tiny_config)
@@ -419,10 +442,11 @@ def test_evaluate_failure_cases(
 
     files = [file_map[name] for name in input_files]
 
-    with pytest.raises(
-        TypeError,
-        match=exception_string if expect_match else None,
-    ):
+    if expect_error:
+        context = pytest.raises(TypeError, match=exception_string)
+    else:
+        context = pytest.warns(UserWarning, match="Skipped")
+    with context:
         with ModelRunner(
             config, model_filename=str(model_file), overwrite_ckpt_check=False
         ) as runner:
@@ -430,6 +454,72 @@ def test_evaluate_failure_cases(
 
     # Metadata-only MzTab should still be written
     assert result_file.is_file()
+    if not expect_error:
+        # Average precision is only computed if evaluation ran.
+        assert runner.average_precision is not None
+
+
+def test_predict_no_valid_spectra(
+    tmp_path, mgf_small_unannotated, tiny_config
+):
+    """Sequencing fails with a descriptive error if every spectrum is
+    skipped."""
+    no_pepmass_file = tmp_path / "no_pepmass.mgf"
+    no_pepmass_file.write_text(
+        "".join(
+            line
+            for line in Path(mgf_small_unannotated)
+            .read_text()
+            .splitlines(keepends=True)
+            if not line.startswith("PEPMASS=")
+        )
+    )
+
+    config = Config(tiny_config)
+    with ModelRunner(config, output_dir=tmp_path) as runner:
+        # The error is raised before the model is used.
+        runner.initialize_model = lambda train: setattr(
+            runner, "model", unittest.mock.MagicMock()
+        )
+        with pytest.warns(UserWarning, match="Skipped"):
+            with pytest.raises(
+                ValueError, match="No valid spectra could be read"
+            ):
+                runner.predict(
+                    [str(no_pepmass_file)],
+                    tmp_path / "result.mztab",
+                    evaluate=False,
+                )
+
+
+@pytest.mark.parametrize(
+    "evaluate, expected_error, match",
+    [
+        (True, TypeError, "Error creating annotated spectrum dataloaders"),
+        (False, KeyError, "seq"),
+    ],
+)
+def test_predict_dataloader_error(
+    tmp_path, mgf_small, tiny_config, evaluate, expected_error, match
+):
+    """Errors while reading the peak files get a descriptive message when
+    evaluating, and are re-raised otherwise."""
+    config = Config(tiny_config)
+    with ModelRunner(config, output_dir=tmp_path) as runner:
+        # The error is raised before the model is used.
+        runner.initialize_model = lambda train: setattr(
+            runner, "model", unittest.mock.MagicMock()
+        )
+        with unittest.mock.patch(
+            "casanovo.denovo.dataloaders.DeNovoDataModule.setup",
+            side_effect=KeyError("seq"),
+        ):
+            with pytest.raises(expected_error, match=match):
+                runner.predict(
+                    [str(mgf_small)],
+                    tmp_path / "result.mztab",
+                    evaluate=evaluate,
+                )
 
 
 def test_metrics_logging(tmp_path, mgf_small, tiny_config):
@@ -588,6 +678,51 @@ def test_log_metrics(
             assert pep_precision == pytest.approx(expected_pep)
             assert aa_precision == pytest.approx(expected_aa_prec)
             assert aa_recall == pytest.approx(expected_aa_rec)
+            # Scores are NaN in this fixture, so no prediction is ranked.
+            assert runner.average_precision == 0.0
+
+
+def test_log_metrics_attaches_eval(monkeypatch, tiny_config):
+    """Precision, coverage, and the ground truth are attached to PSMs."""
+    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer()
+
+    def mock_psm(sequence, idx, score):
+        return PepSpecMatch(
+            sequence=sequence,
+            spectrum_id=("foo", f"index={idx}"),
+            peptide_score=score,
+            charge=2,
+            calc_mz=0.0,
+            exp_mz=0.0,
+            aa_scores=[],
+        )
+
+    # Two spectra: the first prediction is correct, the second is wrong.
+    true_psms = [mock_psm("PEPK", 0, np.nan), mock_psm("PEPR", 1, np.nan)]
+    pred_psms = [mock_psm("PEPK", 0, 0.9), mock_psm("PEPT", 1, 0.4)]
+    loader = [
+        {
+            "peak_file": [p.spectrum_id[0] for p in true_psms],
+            "scan_id": [p.spectrum_id[1] for p in true_psms],
+            "seq": tokenizer.tokenize([p.sequence for p in true_psms]),
+        }
+    ]
+
+    with ModelRunner(Config(tiny_config)) as runner:
+        runner.writer = unittest.mock.MagicMock()
+        runner.writer.psms = pred_psms
+        runner.tokenizer = tokenizer
+        runner.log_metrics(loader)
+
+    # Ranked by score: PEPK (0.9, correct) then PEPT (0.4, wrong).
+    assert pred_psms[0].ground_truth_sequence == "PEPK"
+    assert pred_psms[0].precision == pytest.approx(1.0)
+    assert pred_psms[0].coverage == pytest.approx(0.5)
+    assert pred_psms[1].ground_truth_sequence == "PEPR"
+    assert pred_psms[1].precision == pytest.approx(0.5)
+    assert pred_psms[1].coverage == pytest.approx(1.0)
+    # Average precision = 1.0 * 0.5 + 0.5 * 0.5 = 0.75.
+    assert runner.average_precision == pytest.approx(0.75)
 
 
 @pytest.mark.parametrize(
@@ -650,6 +785,7 @@ def test_initialize_tokenizer():
     mock_config.massivekb_tokenizer = True
     mock_config.residues = {"foo": 100}
     mock_config.replace_isoleucine_with_leucine = True
+    mock_config.replace_n_and_q_deamidated_with_d_and_e = True
 
     runner = ModelRunner(config=mock_config)
 
@@ -663,11 +799,34 @@ def test_initialize_tokenizer():
     mock_tokenizer_cls.assert_called_once_with(
         residues=mock_config.residues,
         replace_isoleucine_with_leucine=True,
+        replace_n_and_q_deamidated_with_d_and_e=True,
         reverse=True,
         start_token=None,
         stop_token="$",
     )
     assert runner.tokenizer is mock_tokenizer
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_initialize_tokenizer_deamidation(replace):
+    """Deamidated N and Q are replaced with D and E only if configured."""
+    config = Config()
+    config.replace_n_and_q_deamidated_with_d_and_e = replace
+
+    runner = ModelRunner(config=config)
+    runner.initialize_tokenizer()
+    tokenizer = runner.tokenizer
+
+    deamidated = tokenizer.tokenize("PEN[Deamidated]Q[Deamidated]K")
+    unmodified = tokenizer.tokenize("PEDEK")
+    if replace:
+        assert "N[Deamidated]" not in tokenizer.residues
+        assert "Q[Deamidated]" not in tokenizer.residues
+        assert torch.equal(deamidated, unmodified)
+    else:
+        assert "N[Deamidated]" in tokenizer.residues
+        assert "Q[Deamidated]" in tokenizer.residues
+        assert not torch.equal(deamidated, unmodified)
 
 
 def test_validate_vocab_compatibility():
@@ -803,9 +962,6 @@ def test_remap_decoder_vocab_no_change(tmp_path, mgf_small, tiny_config):
         assert torch.equal(old_final.weight.data, old_final_data)
 
 
-@pytest.mark.skip(
-    reason="Extending the vocabulary is not supported for the CTC decoder"
-)
 def test_remap_decoder_vocab_extends(tmp_path, mgf_small, tiny_config):
     """Extending vocab copies shared rows and inits new token from source."""
     config = Config(tiny_config)
@@ -844,45 +1000,33 @@ def test_remap_decoder_vocab_extends(tmp_path, mgf_small, tiny_config):
     new_tokenizer = runner.tokenizer
     new_k_mod_idx = new_tokenizer.index["K[Acetyl]"]
     new_k_idx = new_tokenizer.index["K"]
+    # Padding plus the tokens, then the CTC blank in the output layer only.
     new_n = len(new_tokenizer) + 1
 
-    assert runner.model.vocab_size == new_n
+    assert runner.model.vocab_size == new_n + 1
+    assert runner.model.blank_token == new_n
+    assert runner.model.ctc_loss.blank == new_n
+    assert runner.model.ctc_loss_per_seq.blank == new_n
     assert runner.model.hparams["tokenizer"] is new_tokenizer
 
     emb_w = runner.model.decoder.token_encoder.weight.data
     final_w = runner.model.decoder.final.weight.data
+    assert emb_w.shape[0] == new_n
+    assert final_w.shape[0] == new_n + 1
     assert torch.equal(emb_w[new_k_mod_idx], emb_w[new_k_idx])
     assert torch.equal(final_w[new_k_mod_idx], final_w[new_k_idx])
 
-
-def test_remap_decoder_vocab_refused_for_ctc(tmp_path, mgf_small, tiny_config):
-    """A changed vocabulary is refused: the CTC decoder's blank row, stop
-    token and mass table would not follow the remap."""
-    config = Config(tiny_config)
-    config.max_epochs = 1
-    config.n_layers = 1
-
-    with ModelRunner(config=config, output_dir=tmp_path) as runner:
-        runner.train([mgf_small], [mgf_small])
-        runner.trainer.save_checkpoint(tmp_path / "base.ckpt")
-
-    ext_config = Config(tiny_config)
-    ext_config.residues = dict(config.residues)
-    ext_config.residues["K[Acetyl]"] = 128.094963 + 42.010565
-    ext_config.new_token_init = {"K[Acetyl]": "K"}
-    ext_config.n_layers = 1
-
-    runner = ModelRunner(
-        config=ext_config, model_filename=str(tmp_path / "base.ckpt")
+    # The decoding tables follow the new token ids.
+    assert runner.model.stop_token == new_tokenizer.stop_int
+    assert runner.model.token_masses.shape[0] == new_n + 1
+    assert runner.model.token_masses[new_k_mod_idx].item() == pytest.approx(
+        new_residues["K[Acetyl]"]
     )
-    runner.initialize_tokenizer()
-    with pytest.raises(ValueError, match="CTC decoder"):
-        runner.initialize_model(train=True)
+    assert runner.model.token_masses[new_k_idx].item() == pytest.approx(
+        new_residues["K"]
+    )
 
 
-@pytest.mark.skip(
-    reason="Extending the vocabulary is not supported for the CTC decoder"
-)
 def test_remap_decoder_vocab_missing_init_raises(
     tmp_path, mgf_small, tiny_config
 ):
@@ -911,9 +1055,6 @@ def test_remap_decoder_vocab_missing_init_raises(
         runner.initialize_model(train=True)
 
 
-@pytest.mark.skip(
-    reason="Extending the vocabulary is not supported for the CTC decoder"
-)
 def test_remap_decoder_vocab_bad_init_source_raises(
     tmp_path, mgf_small, tiny_config
 ):
@@ -942,9 +1083,6 @@ def test_remap_decoder_vocab_bad_init_source_raises(
         runner.initialize_model(train=True)
 
 
-@pytest.mark.skip(
-    reason="Extending the vocabulary is not supported for the CTC decoder"
-)
 def test_remap_decoder_vocab_drops_token_warns(
     tmp_path, mgf_small, tiny_config, caplog
 ):
@@ -975,9 +1113,6 @@ def test_remap_decoder_vocab_drops_token_warns(
     assert any("dropped" in rec.message.lower() for rec in caplog.records)
 
 
-@pytest.mark.skip(
-    reason="Extending the vocabulary is not supported for the CTC decoder"
-)
 def test_initialize_model_with_new_token_init_passes_validate(
     tmp_path, mgf_small, tiny_config
 ):
@@ -1012,3 +1147,53 @@ def test_initialize_model_with_new_token_init_passes_validate(
         mock_validate.assert_called_once()
 
     assert runner.model.vocab_size == orig_n + 1
+
+
+def test_initialize_trainer_progress_bar(tmp_path, tiny_config):
+    """db_search hides Lightning's progress bar (#655)."""
+    config = Config(tiny_config)
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.progress_bar_callback is not None
+
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True, enable_progress_bar=False)
+        assert runner.trainer.progress_bar_callback is None
+
+
+def test_is_autoregressive_checkpoint_unreadable(tmp_path):
+    """A file that is not a checkpoint is not called autoregressive."""
+    from casanovo.denovo.model_runner import _is_autoregressive_checkpoint
+
+    path = tmp_path / "junk.ckpt"
+    path.write_bytes(b"not a checkpoint")
+    assert not _is_autoregressive_checkpoint(str(path))
+
+
+def test_autoregressive_checkpoint_error(tmp_path, mgf_small, tiny_config):
+    """Loading weights without the CTC blank row names the layout."""
+    config = Config(tiny_config)
+    config.max_epochs = 1
+    config.n_layers = 1
+
+    with ModelRunner(config=config, output_dir=tmp_path) as runner:
+        runner.train([mgf_small], [mgf_small])
+        runner.trainer.save_checkpoint(tmp_path / "ctc.ckpt")
+
+    # Drop the blank row, as in an autoregressive checkpoint.
+    ckpt = torch.load(tmp_path / "ctc.ckpt", weights_only=False)
+    state = ckpt["state_dict"]
+    state["decoder.final.weight"] = state["decoder.final.weight"][:-1]
+    state["decoder.final.bias"] = state["decoder.final.bias"][:-1]
+    torch.save(ckpt, tmp_path / "ar.ckpt")
+
+    runner = ModelRunner(
+        config=config, model_filename=str(tmp_path / "ar.ckpt")
+    )
+    runner.initialize_tokenizer()
+    with pytest.raises(RuntimeError, match="autoregressive Casanovo"):
+        runner.initialize_model(train=False)

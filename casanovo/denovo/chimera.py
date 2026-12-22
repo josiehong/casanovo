@@ -80,6 +80,7 @@ class ChimeraTokenizer(depthcharge.tokenizers.peptides.PeptideTokenizer):
         self,
         residues: Dict[str, float] | None = None,
         replace_isoleucine_with_leucine: bool = False,
+        replace_n_and_q_deamidated_with_d_and_e: bool = False,
         reverse: bool = False,
         start_token: str | None = None,
         stop_token: str | None = "$",
@@ -90,6 +91,9 @@ class ChimeraTokenizer(depthcharge.tokenizers.peptides.PeptideTokenizer):
         super().__init__(
             residues=dict() if residues is None else residues,
             replace_isoleucine_with_leucine=replace_isoleucine_with_leucine,
+            replace_n_and_q_deamidated_with_d_and_e=(
+                replace_n_and_q_deamidated_with_d_and_e
+            ),
             reverse=reverse,
             start_token=start_token,
             stop_token=stop_token,

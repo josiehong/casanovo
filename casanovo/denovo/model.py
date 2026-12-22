@@ -7,6 +7,7 @@ import logging
 import warnings
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
+import depthcharge.constants
 import einops
 import lightning.pytorch as pl
 import numpy as np
@@ -35,8 +36,8 @@ logger = logging.getLogger("casanovo")
 # chimeric charge assignment).
 OVERLAP_TOL_PPM = 20.0
 OVERLAP_MAX_FRAG_CHARGE = 2
-ISOTOPE_SPACING = 1.00335
-H2O_MASS = 18.010565
+ISOTOPE_SPACING = depthcharge.constants.C13
+H2O_MASS = depthcharge.constants.H2O
 PROTON_MASS = 1.007276
 
 

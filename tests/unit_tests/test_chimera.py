@@ -184,9 +184,7 @@ def test_split_chimeric_prediction_top2_and_filtering(tiny_config):
 
     # Three valid peptides of differing length -> at most two are returned,
     # and (with equal per-residue scores) the shorter ones rank higher.
-    tokens = make_tokens(
-        [["A", "A", "R"], ["S", "A", "K"], list("PEPTANEK")]
-    )
+    tokens = make_tokens([["A", "A", "R"], ["S", "A", "K"], list("PEPTANEK")])
     aa_scores = np.full(len(tokens), 0.9)
     preds = model._split_prediction(tokens, aa_scores, pep_score=0.7)
     assert len(preds) == 2

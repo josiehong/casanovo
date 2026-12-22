@@ -264,7 +264,8 @@ class Spec2Pep(pl.LightningModule):
         the config tokenizer is swapped in.
         """
         self.is_chimeric = (
-            getattr(self.tokenizer, "chimeric_separator_token", None) is not None
+            getattr(self.tokenizer, "chimeric_separator_token", None)
+            is not None
         )
         self.chimeric_separator_idx = (
             self.stop_token if self.is_chimeric else None
@@ -394,9 +395,7 @@ class Spec2Pep(pl.LightningModule):
 
         # Make all tensors the right shape for decoding. Keep the
         # spectrum-level ``precursors`` for ``_get_top_peptide``.
-        beam_precursors = einops.repeat(
-            precursors, "B L -> (B S) L", S=beam
-        )
+        beam_precursors = einops.repeat(precursors, "B L -> (B S) L", S=beam)
         mem_masks = einops.repeat(mem_masks, "B L -> (B S) L", S=beam)
         memories = einops.repeat(memories, "B L V -> (B S) L V", S=beam)
         tokens = einops.rearrange(tokens, "B L S -> (B S) L")
@@ -467,9 +466,7 @@ class Spec2Pep(pl.LightningModule):
         # chimeric predictions split and filtered by peak overlap using
         # each spectrum's own precursor charge and m/z.
         return list(
-            self._get_top_peptide(
-                cache_tokens, cache_scores, mzs, precursors
-            )
+            self._get_top_peptide(cache_tokens, cache_scores, mzs, precursors)
         )
 
     def _finish_beams(
@@ -1062,9 +1059,7 @@ class Spec2Pep(pl.LightningModule):
             tol = OVERLAP_TOL_PPM * 1e-6
             lo = np.searchsorted(peaks, ions * (1 - tol))
             hi = np.searchsorted(peaks, ions * (1 + tol), side="right")
-            matched.append(
-                {k for a, b in zip(lo, hi) for k in range(a, b)}
-            )
+            matched.append({k for a, b in zip(lo, hi) for k in range(a, b)})
         union = len(matched[0] | matched[1])
         return len(matched[0] & matched[1]) / union if union else 0.0
 
@@ -1099,7 +1094,11 @@ class Spec2Pep(pl.LightningModule):
         min_isotope, max_isotope = self.isotope_error_range
         return min(
             (
-                abs((mass + k * ISOTOPE_SPACING) / z + PROTON_MASS - precursor_mz),
+                abs(
+                    (mass + k * ISOTOPE_SPACING) / z
+                    + PROTON_MASS
+                    - precursor_mz
+                ),
                 z,
             )
             for z in range(1, self.max_charge + 1)
@@ -1160,9 +1159,7 @@ class Spec2Pep(pl.LightningModule):
             ``True`` if the peptide has no N-terminal modification or exactly
             one placed at its N-terminus, ``False`` otherwise.
         """
-        is_nterm = torch.isin(
-            sub_tokens, self.nterm_idx.to(sub_tokens.device)
-        )
+        is_nterm = torch.isin(sub_tokens, self.nterm_idx.to(sub_tokens.device))
         if not bool(is_nterm.any()):
             return True
         nterm_pos = len(sub_tokens) - 1 if self.tokenizer.reverse else 0

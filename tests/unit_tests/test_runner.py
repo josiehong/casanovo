@@ -157,8 +157,7 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
     assert runner.model.max_charge == 3
     assert runner.model.isotope_error_range == (-1, 2)
     assert (
-        runner.model.decoder.charge_encoder.num_embeddings
-        == config.max_charge
+        runner.model.decoder.charge_encoder.num_embeddings == config.max_charge
     )
     assert next(runner.model.parameters()).device == torch.device("meta")
 

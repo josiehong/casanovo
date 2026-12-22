@@ -35,7 +35,6 @@ _config_optional = frozenset(
     {
         "charge_range",
         "chimera",
-        "chimera_curriculum",
         "chimera_max_peak_iou",
         "decoder_frames",
         "isolation_window_offset",
@@ -111,7 +110,6 @@ class Config:
         max_peptide_len=int,
         decoder_frames=int,
         chimera=bool,
-        chimera_curriculum=int,
         chimera_max_peak_iou=float,
         predict_batch_size=int,
         top_match=int,

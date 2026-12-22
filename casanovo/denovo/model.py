@@ -666,10 +666,9 @@ class Spec2Pep(pl.LightningModule):
         """
         Log the loss of chimeric and single-peptide spectra separately.
 
-        Both kinds sit in every batch and the curriculum changes the mix,
-        so the pooled loss moves with the mix as well as with the model.
-        Validation holds the mix fixed, but its single-peptide majority
-        still dilutes anything that happens only to chimeric spectra.
+        Both kinds sit in every batch, in whatever proportion the data
+        holds, and the single-peptide majority dilutes anything that
+        happens only to chimeric spectra.
 
         The two are told apart by the second annotation: ``seq_2`` is all
         padding when only one peptide is named. An empty group is not

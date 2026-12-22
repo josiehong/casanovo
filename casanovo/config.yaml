@@ -71,10 +71,6 @@ decoder_frames: 120
 # set: the two co-isolated precursors rarely share the annotated charge, so
 # each half has to find its own.
 chimera: true
-# Chimeric curriculum for training: epoch k puts k chimeric spectra in every
-# training batch, up to this many, and fills the rest with single-peptide
-# spectra. Empty trains on the data as it comes.
-chimera_curriculum:
 # Chimeric mode only. Two predictions on one spectrum that explain mostly the
 # same fragment peaks are two variants of one peptide, not two peptides. Each
 # peptide's b and y ions (fragment charges 1 to min(2, precursor charge - 1))

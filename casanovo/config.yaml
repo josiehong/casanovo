@@ -15,7 +15,8 @@ min_peptide_len: 6
 max_peptide_len: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024
-# Number of PSMs for each spectrum.
+# Number of PSMs for each spectrum. In chimeric mode it counts candidate
+# pairs.
 top_match: 1
 # Sequence the two co-fragmented peptides of a chimeric spectrum, joined by
 # the stop token, instead of a single peptide. Training annotations are then

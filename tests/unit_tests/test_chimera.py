@@ -198,6 +198,49 @@ def test_chimeric_decode_yields_two_peptides(tiny_config):
     assert {seq for _, _, seq in preds[0]} == {"PEPK", "AAR"}
 
 
+@pytest.mark.parametrize("top_match,expected", [(1, 2), (2, 4)])
+def test_top_match_counts_candidate_pairs(tiny_config, top_match, expected):
+    """`top_match` is a number of candidate pairs: each contributes its own
+    peptides, so a spectrum receives up to twice as many predictions."""
+    model = _chimera_model(
+        tiny_config, min_peptide_len=3, n_beams=2, top_match=top_match
+    )
+    model.tokenizer.reverse = False
+    model.max_peptide_len = 12
+    stop, index = model.stop_token, model.tokenizer.index
+    length = model.max_peptide_len + 1
+
+    def tokens_of(first, second):
+        return (
+            [index[aa] for aa in first]
+            + [stop]
+            + [index[aa] for aa in second]
+            + [stop]
+        )
+
+    # Two finished beams, the better-scoring one first. A candidate is
+    # cached at the step its final token sits on.
+    candidates = [
+        (tokens_of("PEPK", "AAND"), 0.9),
+        (tokens_of("SAK", "TTND"), 0.5),
+    ]
+    cache_tokens = torch.zeros(1, 2, length, length, dtype=torch.int32)
+    cache_scores = torch.zeros(1, 2, length, length)
+    for beam, (tokens, prob) in enumerate(candidates):
+        step = len(tokens) - 1
+        cache_tokens[0, beam, step, : step + 1] = torch.tensor(tokens)
+        cache_scores[0, beam, step, : step + 1] = prob
+
+    preds = list(model._get_top_peptide(cache_tokens, cache_scores))[0]
+    sequences = [seq for _, _, seq in preds]
+
+    assert len(sequences) == expected
+    # The best pair comes first, and the second pair is kept whole.
+    assert set(sequences[:2]) == {"PEPK", "AAND"}
+    if top_match > 1:
+        assert set(sequences[2:]) == {"SAK", "TTND"}
+
+
 def test_split_chimeric_prediction(tiny_config):
     """A chimeric prediction is split into two single-peptide predictions."""
     model = _chimera_model(tiny_config, min_peptide_len=2)
@@ -508,17 +551,17 @@ def test_chimera_off_is_standard_casanovo(tiny_config):
 
 
 @pytest.mark.parametrize("chimera", [True, False])
-def test_chimera_off_allows_several_matches(tiny_config, chimera):
-    """`top_match` above 1 is rejected in chimeric mode only."""
+def test_several_matches_allowed(tiny_config, chimera):
+    """`top_match` above 1 is accepted in either mode and reaches the
+    model."""
     config = Config(tiny_config)
     config.chimera = chimera
     config.top_match = 3
 
-    if chimera:
-        with pytest.raises(ValueError, match="'top_match' must be 1"):
-            ModelRunner(config=config)
-    else:
-        assert ModelRunner(config=config).config.top_match == 3
+    runner = ModelRunner(config=config)
+    runner.initialize_tokenizer()
+    runner.initialize_model(train=True)
+    assert runner.model.top_match == 3
 
 
 def test_chimera_off_trains_and_sequences(tmp_path, mgf_small, tiny_config):

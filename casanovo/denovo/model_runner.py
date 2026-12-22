@@ -71,11 +71,6 @@ class ModelRunner:
         overwrite_ckpt_check: Optional[bool] = True,
     ) -> None:
         """Initialize a ModelRunner."""
-        # In chimeric mode each prediction is split into up to two peptides, so
-        # returning multiple matches per spectrum is not well-defined.
-        if config.chimera and config.top_match != 1:
-            raise ValueError("'top_match' must be 1 in chimeric mode.")
-
         self.config = config
         self.model_filename = model_filename
         self.output_dir = output_dir

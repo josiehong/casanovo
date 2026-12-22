@@ -88,7 +88,9 @@ class Spec2Pep(pl.LightningModule):
     n_beams : int
         Number of beams used during beam search decoding.
     top_match : int
-        Number of PSMs to return for each spectrum.
+        Number of PSMs to return for each spectrum. In chimeric mode it
+        counts candidate pairs, so a spectrum can receive up to
+        ``2 * top_match`` PSMs.
     n_log : int
         The number of epochs to wait between logging messages.
     train_label_smoothing : float
@@ -769,6 +771,12 @@ class Spec2Pep(pl.LightningModule):
         """
         Return the peptide with the highest confidence score for each
         spectrum from the cache tensors.
+
+        ``top_match`` candidates are taken from the pool of finished beams.
+        In chimeric mode each is a pair, split and filtered for redundancy
+        on its own (`_split_prediction`). Candidates are alternative
+        readings of one spectrum, so a peptide is kept even when another
+        candidate holds it too.
 
         Parameters
         ----------

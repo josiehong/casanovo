@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed a crash in database search when `max_mods` is empty, the setting that generates every isoform: the check for unconfigured modified residues compared it against zero and raised `TypeError`.
 - Decoder frames can attend to one another. Every frame is fed the padding token, whose embedding is zero, so the inferred target padding mask marked them all as padding and left only the precursor token visible.
 - Database-search candidates are no longer scored against the padding of whichever batch they landed in.
 - De novo predictions shorter than `min_peptide_len` are withheld again; beam search enforced this and CTC decoding replaced it.

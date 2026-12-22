@@ -22,11 +22,16 @@ from torch.utils.data import DataLoader
 from .. import utils
 from ..config import Config
 from ..data import db_utils, ms_io
-from ..denovo.chimera import ChimeraTokenizer, MskbChimeraTokenizer
+from ..denovo.chimera import (
+    ChimeraTokenizer,
+    MskbChimeraTokenizer,
+    detokenize_peptides,
+)
 from ..denovo.dataloaders import DeNovoDataModule
 from ..denovo.evaluate import (
     aa_match_batch,
     aa_match_metrics,
+    pair_peptides,
     precision_coverage,
 )
 from ..denovo.model import DbSpec2Pep, Spec2Pep
@@ -258,23 +263,32 @@ class ModelRunner:
         for export as additional mzTab columns, and the average precision
         is stored for the end-of-run report.
 
+        Each PSM is evaluated separately: the predictions of a chimeric
+        spectrum are paired with its true peptides in the best-matching
+        order, and predictions in excess of the true peptides are
+        incorrect. Coverage is relative to the number of spectra, so it
+        can exceed 1; the average precision only considers the
+        precision-coverage curve up to a coverage of 1.
+
         Parameters
         ----------
         test_dataloader : DataLoader
             Index containing the annotated spectra used to generate
             model predictions.
         """
-        pred_seqs, true_seqs, pred_i = [], [], 0
-        psms, scores = [], []
+        pred_seqs, true_seqs, pred_i, n_spectra = [], [], 0, 0
+        psms, scores, annotations = [], [], []
 
         for batch in test_dataloader:
-            for peak_file, scan_id, true_seq in zip(
+            for peak_file, scan_id, spec_true in zip(
                 batch["peak_file"],
                 batch["scan_id"],
-                self.tokenizer.detokenize(batch["seq"], join=False),
+                detokenize_peptides(self.tokenizer, batch["seq"], join=False),
             ):
-                true_seqs.append(true_seq)
-                if pred_i < len(self.writer.psms) and self.writer.psms[
+                n_spectra += 1
+                # A chimeric spectrum can have multiple (consecutive) PSMs.
+                spec_psms, spec_pred = [], []
+                while pred_i < len(self.writer.psms) and self.writer.psms[
                     pred_i
                 ].spectrum_id == (peak_file, scan_id):
                     curr_pred = self.tokenizer.tokenize(
@@ -283,14 +297,26 @@ class ModelRunner:
                     if self.tokenizer.reverse:
                         curr_pred = curr_pred[::-1]
 
-                    pred_seqs.append(curr_pred)
-                    psms.append(self.writer.psms[pred_i])
-                    scores.append(self.writer.psms[pred_i].peptide_score)
+                    spec_pred.append(curr_pred)
+                    spec_psms.append(self.writer.psms[pred_i])
                     pred_i += 1
-                else:
-                    pred_seqs.append(None)
-                    psms.append(None)
-                    scores.append(None)
+
+                for i_true, i_pred in pair_peptides(
+                    spec_true, spec_pred, self.tokenizer.residues
+                ):
+                    has_true, has_pred = i_true is not None, i_pred is not None
+                    true_seqs.append(spec_true[i_true] if has_true else None)
+                    pred_seqs.append(spec_pred[i_pred] if has_pred else None)
+                    psms.append(spec_psms[i_pred] if has_pred else None)
+                    scores.append(
+                        spec_psms[i_pred].peptide_score if has_pred else None
+                    )
+                    # Report the full annotation for an excess prediction.
+                    annotations.append(
+                        "".join(spec_true[i_true])
+                        if has_true
+                        else "+".join("".join(seq) for seq in spec_true)
+                    )
 
         aa_matches_batch, n_aa_true, n_aa_pred = aa_match_batch(
             true_seqs, pred_seqs, self.tokenizer.residues
@@ -313,19 +339,18 @@ class ModelRunner:
             order, coverage, precision = precision_coverage(
                 [scores[i] for i in scored],
                 [pep_matches[i] for i in scored],
-                len(true_seqs),
+                n_spectra,
             )
             # Average precision is the area under the precision-coverage
-            # curve: the precision at each rank weighted by its coverage
-            # increment (1 / n_spectra).
+            # curve up to a coverage of 1: the precision at each rank
+            # weighted by its coverage increment (1 / n_spectra).
+            increments = np.diff(np.r_[0.0, coverage])
             self.average_precision = float(
-                np.sum(precision * np.diff(np.r_[0.0, coverage]))
+                np.sum((precision * increments)[coverage <= 1])
             )
             for rank, scored_idx in enumerate(order):
                 i = scored[scored_idx]
-                psms[i].ground_truth_sequence = (
-                    "".join(true_seqs[i]) if true_seqs[i] else ""
-                )
+                psms[i].ground_truth_sequence = annotations[i]
                 psms[i].precision = float(precision[rank])
                 psms[i].coverage = float(coverage[rank])
 

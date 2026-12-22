@@ -19,6 +19,7 @@ from ..data import ms_io, psm
 from ..data.db_utils import PROTON
 from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
 from . import evaluate
+from .chimera import detokenize_peptides
 
 logger = logging.getLogger("casanovo")
 
@@ -1431,12 +1432,21 @@ class Spec2Pep(pl.LightningModule):
 
         # Calculate and log amino acid and peptide match evaluation
         # metrics from the predicted peptides (main files only).
-        peptides_true = self.tokenizer.detokenize(batch["seq"])
-        peptides_pred = [
-            pred
-            for spectrum_preds in self.forward(batch)
-            for _, _, pred in spectrum_preds
-        ]
+        peptides_true, peptides_pred = [], []
+        for spectrum_true, spectrum_preds in zip(
+            detokenize_peptides(self.tokenizer, batch["seq"]),
+            self.forward(batch),
+        ):
+            spectrum_pred = [pred for _, _, pred in spectrum_preds]
+            for i_true, i_pred in evaluate.pair_peptides(
+                spectrum_true, spectrum_pred, self.tokenizer.residues
+            ):
+                peptides_true.append(
+                    None if i_true is None else spectrum_true[i_true]
+                )
+                peptides_pred.append(
+                    None if i_pred is None else spectrum_pred[i_pred]
+                )
         aa_precision, _, pep_precision = evaluate.aa_match_metrics(
             *evaluate.aa_match_batch(
                 peptides_true, peptides_pred, self.tokenizer.residues

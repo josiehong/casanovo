@@ -1,7 +1,8 @@
 """Methods to evaluate peptide-spectrum predictions."""
 
+import itertools
 import re
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from spectrum_utils.utils import mass_diff
@@ -250,6 +251,56 @@ def aa_match_batch(
     return aa_matches_batch, n_aa1, n_aa2
 
 
+def pair_peptides(
+    peptides_true: Sequence,
+    peptides_pred: Sequence,
+    aa_dict: Dict[str, float],
+) -> List[Tuple[Optional[int], Optional[int]]]:
+    """
+    Pair the true and predicted peptides of a single spectrum.
+
+    The peptides of a chimeric spectrum have no inherent order, so the
+    pairing with the most peptide matches is used, with ties broken by the
+    number of amino acid matches and then by the given order. Each peptide
+    is used at most once. A true peptide without a prediction and a
+    prediction without a true peptide are paired with ``None``.
+
+    Parameters
+    ----------
+    peptides_true : Sequence
+        The true peptides of the spectrum (at most two).
+    peptides_pred : Sequence
+        The predicted peptides of the spectrum.
+    aa_dict : Dict[str, float]
+        Mapping of amino acid tokens to their mass values.
+
+    Returns
+    -------
+    List[Tuple[Optional[int], Optional[int]]]
+        The indices of the paired true and predicted peptides.
+    """
+    n_true, n_pred = len(peptides_true), len(peptides_pred)
+    candidates = [*range(n_pred), *[None] * (n_true - n_pred)]
+    assignments = list(itertools.permutations(candidates, n_true))
+
+    def n_matches(assignment: Tuple[Optional[int], ...]) -> Tuple[int, int]:
+        matches, _, _ = aa_match_batch(
+            peptides_true,
+            [None if i is None else peptides_pred[i] for i in assignment],
+            aa_dict,
+        )
+        return (
+            sum(bool(pep_match) for _, pep_match in matches),
+            sum(int(aa_matches.sum()) for aa_matches, _ in matches),
+        )
+
+    best = assignments[0]
+    if len(assignments) > 1:
+        best = max(assignments, key=n_matches)
+    unpaired = [i for i in range(n_pred) if i not in best]
+    return [*enumerate(best), *((None, i) for i in unpaired)]
+
+
 def aa_match_metrics(
     aa_matches_batch: List[Tuple[np.ndarray, bool]],
     n_aa_true: int,
@@ -300,13 +351,15 @@ def precision_coverage(
     Compute the peptide precision-coverage curve.
 
     Predictions are ranked by decreasing score. At each rank, coverage is
-    the fraction of all spectra that have been predicted and precision is
-    the fraction of those predictions that match the ground truth.
+    the number of predictions so far divided by the number of spectra and
+    precision is the fraction of those predictions that match the ground
+    truth. Coverage can exceed 1 when chimeric spectra receive more than
+    one prediction.
 
     Parameters
     ----------
     scores : Iterable[float]
-        The prediction score for each predicted spectrum.
+        The score of each prediction.
     pep_matches : Iterable[bool]
         Whether each prediction matches the ground truth peptide.
     n_spectra : int

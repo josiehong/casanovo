@@ -1,11 +1,15 @@
+import unittest.mock
+
 import depthcharge.tokenizers.peptides
 import numpy as np
 import pytest
 import torch
 
 from casanovo.config import Config
+from casanovo.data.psm import PepSpecMatch
 from casanovo.denovo.chimera import ChimeraTokenizer
 from casanovo.denovo.model import Spec2Pep
+from casanovo.denovo.model_runner import ModelRunner
 
 
 def test_chimera_tokenizer_split_and_compliment():
@@ -463,3 +467,86 @@ def test_beam_search_decode_spectrum_level_precursors(
     assert len(preds) == batch
     assert seen["precursors"].shape == (batch, 3)
     assert torch.equal(seen["precursors"], precursors)
+
+
+def _log_metrics(tiny_config, true, pred):
+    """Evaluate PSMs given as (spectrum index, sequence, score)."""
+    tokenizer = ChimeraTokenizer(reverse=True)
+    psms = [
+        PepSpecMatch(
+            sequence=sequence,
+            spectrum_id=("foo", f"index={idx}"),
+            peptide_score=score,
+            charge=2,
+            calc_mz=0.0,
+            exp_mz=0.0,
+            aa_scores=[],
+        )
+        for idx, sequence, score in pred
+    ]
+    loader = [
+        {
+            "peak_file": ["foo"] * len(true),
+            "scan_id": [f"index={idx}" for idx in range(len(true))],
+            "seq": tokenizer.tokenize(true, add_stop=True),
+        }
+    ]
+    with (
+        unittest.mock.patch("casanovo.denovo.model_runner.logger") as logger,
+        ModelRunner(Config(tiny_config)) as runner,
+    ):
+        runner.writer = unittest.mock.MagicMock()
+        runner.writer.psms = psms
+        runner.tokenizer = tokenizer
+        runner.log_metrics(loader)
+    pep, aa_prec, aa_rec = [c[0][1] for c in logger.info.call_args_list[-3:]]
+    return psms, runner.average_precision, pep, aa_prec, aa_rec
+
+
+def test_log_metrics_chimeric(tiny_config):
+    """Both peptides of a chimera are evaluated in either order, and the
+    spectra after a chimera stay aligned with their predictions."""
+    psms, avg_precision, *metrics = _log_metrics(
+        tiny_config,
+        ["PEPK+GASR", "PEPR"],
+        [(0, "GASR", 0.9), (0, "PEPK", 0.8), (1, "PEPR", 0.7)],
+    )
+    assert metrics == pytest.approx([100, 100, 100])
+    assert [p.ground_truth_sequence for p in psms] == ["GASR", "PEPK", "PEPR"]
+    assert [p.precision for p in psms] == pytest.approx([1, 1, 1])
+    # Coverage is relative to the two spectra, so it exceeds 1.
+    assert [p.coverage for p in psms] == pytest.approx([0.5, 1, 1.5])
+    # The average precision stops at a coverage of 1.
+    assert avg_precision == pytest.approx(1)
+
+
+def test_log_metrics_chimeric_extra_and_missing(tiny_config):
+    """An excess prediction is incorrect and a missing one is not found."""
+    psms, avg_precision, *metrics = _log_metrics(
+        tiny_config,
+        ["PEPK", "PEPK+GASR"],
+        [(0, "WWWW", 0.9), (0, "PEPK", 0.8), (1, "GASR", 0.7)],
+    )
+    # Two correct; one excess and one missing peptide.
+    assert metrics == pytest.approx([50, 100 * 8 / 12, 100 * 8 / 12])
+    assert [p.ground_truth_sequence for p in psms] == ["PEPK", "PEPK", "GASR"]
+    assert [p.precision for p in psms] == pytest.approx([0, 1 / 2, 2 / 3])
+    # Only the first two of three PSMs are within a coverage of 1.
+    assert avg_precision == pytest.approx((0 + 1 / 2) / 2)
+
+
+def test_validation_precision_chimeric(tiny_config):
+    """Validation precision pairs predictions with their own spectrum."""
+    model = _chimera_model(tiny_config, calculate_precision=True)
+    batch = {
+        "seq": model.tokenizer.tokenize(["PEPK+GASR", "PEPR"], add_stop=True)
+    }
+    preds = [[(1.0, None, "GASR"), (1.0, None, "PEPK")], [(1.0, None, "PEPR")]]
+    model.forward = lambda _: preds
+    model._forward_step = lambda b: (None, b["seq"], None, None)
+    model._calc_chimeric_loss = lambda *_: torch.tensor(0.0)
+    logged = {}
+    model.log = lambda name, value, **_: logged.update({name: value})
+    model.validation_step(batch, 0)
+    assert logged["pep_precision"] == pytest.approx(1)
+    assert logged["aa_precision"] == pytest.approx(1)

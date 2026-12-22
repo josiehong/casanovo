@@ -179,6 +179,43 @@ class MskbChimeraTokenizer(ChimeraTokenizer):
     _parse_peptide = depthcharge.primitives.Peptide.from_massivekb
 
 
+def detokenize_peptides(
+    tokenizer: PeptideTokenizer, tokens: torch.Tensor, join: bool = True
+) -> List[List[str] | List[List[str]]]:
+    """Detokenize each peptide of (possibly chimeric) tokenized sequences.
+
+    The stop token separates the peptides of a chimeric sequence, whereas
+    ``tokenizer.detokenize`` drops everything after the first stop token.
+
+    Parameters
+    ----------
+    tokenizer : PeptideTokenizer
+        The tokenizer that was used to tokenize the sequences.
+    tokens : torch.Tensor of shape (n_sequences, max_length)
+        The zero-padded tokens.
+    join : bool
+        Return each peptide as a string instead of a list of tokens.
+
+    Returns
+    -------
+    List[List[str] | List[List[str]]]
+        The peptides of each sequence.
+    """
+    sequences = []
+    for row in tokens:
+        row = row[row != 0]
+        stops = (row == tokenizer.stop_int).nonzero()[:, 0].tolist()
+        starts = [0, *(stop + 1 for stop in stops)]
+        sequences.append(
+            [
+                tokenizer.detokenize(row[start:end][None], join=join)[0]
+                for start, end in zip(starts, [*stops, len(row)])
+                if end > start
+            ]
+        )
+    return sequences
+
+
 class ChimeraAnnotatedSpectrumDataset(AnnotatedSpectrumDataset):
     """An annotated spectrum dataset that emits complement sequences.
 

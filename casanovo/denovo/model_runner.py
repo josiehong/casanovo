@@ -15,6 +15,7 @@ import lightning.pytorch.loggers
 import numpy as np
 import torch
 from depthcharge.tokenizers import PeptideTokenizer
+from depthcharge.tokenizers.peptides import MskbPeptideTokenizer
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import DataLoader
@@ -72,7 +73,7 @@ class ModelRunner:
         """Initialize a ModelRunner."""
         # In chimeric mode each prediction is split into up to two peptides, so
         # returning multiple matches per spectrum is not well-defined.
-        if config.top_match != 1:
+        if config.chimera and config.top_match != 1:
             raise ValueError("'top_match' must be 1 in chimeric mode.")
 
         self.config = config
@@ -549,10 +550,19 @@ class ModelRunner:
 
     def initialize_tokenizer(self) -> None:
         """Initialize the peptide tokenizer."""
-        if self.config.massivekb_tokenizer:
-            tokenizer_clss = MskbChimeraTokenizer
+        # The chimera tokenizers differ only in splitting a "PEP1+PEP2"
+        # annotation into its two peptides. They add no residue, so the
+        # alphabet and the vocabulary are the same either way.
+        if self.config.chimera:
+            tokenizer_clss = (
+                MskbChimeraTokenizer
+                if self.config.massivekb_tokenizer
+                else ChimeraTokenizer
+            )
+        elif self.config.massivekb_tokenizer:
+            tokenizer_clss = MskbPeptideTokenizer
         else:
-            tokenizer_clss = ChimeraTokenizer
+            tokenizer_clss = PeptideTokenizer
 
         self.tokenizer = tokenizer_clss(
             residues=self.config.residues,

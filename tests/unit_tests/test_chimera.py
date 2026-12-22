@@ -401,6 +401,91 @@ def test_config_chimera_max_peak_iou_optional(tmp_path):
     assert Config(str(path)).chimera_max_peak_iou == 1.0
 
 
+def test_config_chimera_optional(tmp_path):
+    """A user config may omit `chimera`, which is on by default."""
+    import yaml
+
+    default = yaml.safe_load(Config._default_config.read_text())
+    assert default["chimera"] is True
+    path = tmp_path / "user.yaml"
+    del default["chimera"]
+    path.write_text(yaml.safe_dump(default))
+    assert Config(str(path)).chimera is True
+    default["chimera"] = False
+    path.write_text(yaml.safe_dump(default))
+    assert Config(str(path)).chimera is False
+
+
+def test_chimera_off_is_standard_casanovo(tiny_config):
+    """With `chimera` off the tokenizer and the model are the standard ones."""
+    config = Config(tiny_config)
+    config.chimera = False
+
+    runner = ModelRunner(config=config)
+    runner.initialize_tokenizer()
+    assert not isinstance(runner.tokenizer, ChimeraTokenizer)
+    assert isinstance(
+        runner.tokenizer, depthcharge.tokenizers.peptides.PeptideTokenizer
+    )
+
+    runner.initialize_model(train=True)
+    assert runner.model.is_chimeric is False
+    assert runner.model.chimeric_separator_idx is None
+
+    # A prediction is never split: a sequence is returned whole, with the
+    # beam's own peptide score.
+    tokens = runner.tokenizer.tokenize(["PEPTLDEK"])[0]
+    aa_scores = np.linspace(0.9, 0.5, len(tokens))
+    preds = runner.model._split_prediction(tokens, aa_scores, pep_score=0.7)
+    assert len(preds) == 1
+    assert preds[0][2] == "PEPTLDEK"
+    assert preds[0][0] == 0.7
+
+
+@pytest.mark.parametrize("chimera", [True, False])
+def test_chimera_off_allows_several_matches(tiny_config, chimera):
+    """`top_match` above 1 is rejected in chimeric mode only."""
+    config = Config(tiny_config)
+    config.chimera = chimera
+    config.top_match = 3
+
+    if chimera:
+        with pytest.raises(ValueError, match="'top_match' must be 1"):
+            ModelRunner(config=config)
+    else:
+        assert ModelRunner(config=config).config.top_match == 3
+
+
+def test_chimera_off_trains_and_sequences(tmp_path, mgf_small, tiny_config):
+    """A full train and sequence run with `chimera` off, on single-peptide
+    annotations and the standard (non-chimeric) dataset."""
+    config = Config(tiny_config)
+    config.chimera = False
+    config.max_epochs = 1
+    config.n_layers = 1
+    ckpt = tmp_path / "epoch=0-step=1.ckpt"
+    mztab = tmp_path / "test.mztab"
+
+    with ModelRunner(config=config, output_dir=tmp_path) as runner:
+        runner.train([mgf_small], [mgf_small])
+        # The standard dataset emits no complement sequence, so the loss
+        # reduces to the standard cross-entropy.
+        assert "seq_compliment" not in next(
+            iter(runner.loaders.train_dataloader())
+        )
+
+    with ModelRunner(
+        config, model_filename=str(ckpt), overwrite_ckpt_check=False
+    ) as runner:
+        runner.predict([mgf_small], str(mztab))
+
+    assert mztab.is_file()
+    # One PSM per spectrum: no prediction is split in two.
+    assert len(runner.writer.psms) == len(
+        {psm.spectrum_id for psm in runner.writer.psms}
+    )
+
+
 def test_chimera_max_peak_iou_one_keeps_both(tiny_config):
     """At chimera_max_peak_iou = 1 no pair of peptides is dropped, even
     when they share every peak (IoU 1)."""

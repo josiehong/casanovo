@@ -250,7 +250,10 @@ class DeNovoDataModule(pl.LightningDataModule):
         ]
         self.valid_charge = np.arange(1, max_charge + 1)
 
-        self.tokenizer = tokenizer or ChimeraTokenizer()
+        # Chimeric handling follows the tokenizer: `ModelRunner` passes a
+        # `ChimeraTokenizer` when the config's `chimera` is set, and an
+        # annotated dataset then also emits the complement sequence.
+        self.tokenizer = tokenizer or PeptideTokenizer()
 
         # Set to None to disable shuffling, otherwise Torch throws an error.
         self.shuffle = shuffle if shuffle else None

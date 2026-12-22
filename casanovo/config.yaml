@@ -17,7 +17,15 @@ max_peptide_len: 100
 predict_batch_size: 1024
 # Number of PSMs for each spectrum.
 top_match: 1
-# Chimeric predictions only. Two peptides of one prediction that explain
+# Sequence the two co-fragmented peptides of a chimeric spectrum, joined by
+# the stop token, instead of a single peptide. Training annotations are then
+# written "PEP1+PEP2", and the loss takes the cheaper of the two peptide
+# orders so that neither is privileged. Off, Casanovo trains and sequences one
+# peptide per spectrum, as upstream. A checkpoint is tied to the setting it
+# was trained with: the vocabulary is the same either way, but a non-chimeric
+# model has never been asked to emit a second peptide.
+chimera: true
+# Chimeric mode only. Two peptides of one prediction that explain
 # mostly the same fragment peaks are two variants of one peptide, not two
 # peptides. Each peptide's b and y ions (fragment charges 1 to min(2, precursor
 # charge - 1)) are matched to the spectrum's peaks within 20 ppm, and when the

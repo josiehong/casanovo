@@ -29,7 +29,7 @@ _config_deprecated = dict(
 # the packaged config.yaml when a user config omits them, so adding an option
 # does not invalidate every config in the wild (casanovo otherwise requires a
 # user config to list every key).
-_config_optional = frozenset({"chimera_max_peak_iou"})
+_config_optional = frozenset({"chimera", "chimera_max_peak_iou"})
 
 
 def _int_or_float(value: Union[int, float]) -> Union[int, float]:
@@ -91,6 +91,7 @@ class Config:
         max_peptide_len=int,
         predict_batch_size=int,
         top_match=int,
+        chimera=bool,
         chimera_max_peak_iou=float,
         accelerator=str,
         devices=int,

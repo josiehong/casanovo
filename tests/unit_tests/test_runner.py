@@ -753,9 +753,20 @@ def test_verify_tokenizer(
         assert not any(rec.levelname == "WARNING" for rec in caplog.records)
 
 
-def test_initialize_tokenizer():
+@pytest.mark.parametrize(
+    "chimera,massivekb,tokenizer_clss",
+    [
+        (True, True, "MskbChimeraTokenizer"),
+        (True, False, "ChimeraTokenizer"),
+        (False, True, "MskbPeptideTokenizer"),
+        (False, False, "PeptideTokenizer"),
+    ],
+)
+def test_initialize_tokenizer(chimera, massivekb, tokenizer_clss):
+    """The tokenizer follows both `chimera` and `massivekb_tokenizer`."""
     mock_config = unittest.mock.MagicMock()
-    mock_config.massivekb_tokenizer = True
+    mock_config.chimera = chimera
+    mock_config.massivekb_tokenizer = massivekb
     mock_config.residues = {"foo": 100}
     mock_config.replace_isoleucine_with_leucine = True
     mock_config.replace_n_and_q_deamidated_with_d_and_e = True
@@ -764,7 +775,7 @@ def test_initialize_tokenizer():
     runner = ModelRunner(config=mock_config)
 
     with unittest.mock.patch(
-        "casanovo.denovo.model_runner.MskbChimeraTokenizer"
+        f"casanovo.denovo.model_runner.{tokenizer_clss}"
     ) as mock_tokenizer_cls:
         mock_tokenizer = unittest.mock.MagicMock()
         mock_tokenizer_cls.return_value = mock_tokenizer

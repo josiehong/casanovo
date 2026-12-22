@@ -480,7 +480,11 @@ class Spec2Pep(pl.LightningModule):
 
         Beams are finished by predicting the stop token or because they
         were terminated due to violating minimum peptide length or
-        invalid N-terminal modification placement.
+        invalid N-terminal modification placement. In chimeric mode the
+        stop token is also the peptide boundary, so a beam finishes on its
+        second stop; a beam that emits neither within ``max_peptide_len``
+        steps is never cached and that spectrum goes unsequenced, as for a
+        beam that never stops in non-chimeric mode.
 
         Parameters
         ----------
@@ -514,11 +518,18 @@ class Spec2Pep(pl.LightningModule):
             batch_size, dtype=torch.bool, device=device
         )
         ends_stop_token = current_tokens == self.stop_token
-        if getattr(self, "force_chimera", False):
-            # Force-chimera decode: the first stop is the peptide boundary, not
-            # the terminator, so a beam only finishes once a SECOND stop has been
-            # emitted (every spectrum gets two peptides). tokens[:, :step + 1] is
-            # the beam so far, including the current step.
+        if self.is_chimeric:
+            # A chimeric beam's first stop is the peptide boundary, not the
+            # terminator, so it only finishes once a SECOND stop has been
+            # emitted: every spectrum is sequenced as two peptides, and a
+            # spectrum the model would rather explain with one yields two
+            # peptides that `_split_prediction` reduces back to one (a repeat,
+            # a too-short second peptide, or a peak overlap above
+            # `chimera_max_peak_iou`). Were a single stop to finish a beam, the
+            # one-peptide beam would almost always win the final selection: a
+            # peptide score is a product of token probabilities, so it falls
+            # with every token added. tokens[:, :step + 1] is the beam so far,
+            # including the current step.
             n_stops = (tokens[:, : step + 1] == self.stop_token).sum(dim=1)
             ends_stop_token = ends_stop_token & (n_stops >= 2)
         finished_beams[ends_stop_token] = True

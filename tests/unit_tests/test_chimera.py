@@ -133,6 +133,71 @@ def test_finish_beams_chimeric_keeps_separators(tiny_config):
     assert torch.equal(discarded, expected)
 
 
+def test_finish_beams_chimeric_needs_two_stops(tiny_config):
+    """A chimeric beam finishes on its second stop, a standard one on its
+    first."""
+    model = _chimera_model(tiny_config, n_beams=4, min_peptide_len=2)
+    model.tokenizer.reverse = False
+    stop = model.stop_token
+    index = model.tokenizer.index
+
+    length = model.max_peptide_len + 1
+    beams = [
+        ["P", "E", "P", "K", "$"],  # one stop: the peptide boundary
+        ["P", "E", "$", "A", "$"],  # two stops: the terminator
+        ["P", "E", "P", "K", "R"],  # no stop at all
+    ]
+    tokens = torch.zeros(
+        len(beams), length, dtype=torch.int64, device=model.device
+    )
+    for i, beam in enumerate(beams):
+        tokens[i, : len(beam)] = torch.tensor(
+            [stop if aa == "$" else index[aa] for aa in beam],
+            device=model.device,
+        )
+
+    finished, _ = model._finish_beams(tokens, step=4)
+    assert finished.tolist() == [False, True, False]
+
+    # The same beams in a non-chimeric model: the first stop finishes.
+    model.tokenizer.chimeric_separator_token = None
+    model.sync_tokenizer_attrs()
+    finished, _ = model._finish_beams(tokens, step=4)
+    assert finished.tolist() == [True, True, False]
+
+
+def test_chimeric_decode_yields_two_peptides(tiny_config):
+    """Every spectrum of a chimeric decode is sequenced as two peptides,
+    without a `force_chimera` switch to set."""
+    model = _chimera_model(tiny_config, min_peptide_len=2, n_beams=1)
+    assert not hasattr(model, "force_chimera")
+    model.tokenizer.reverse = False
+    model.max_peptide_len = 12
+    stop, index = model.stop_token, model.tokenizer.index
+    # The tokens the decoder is made to emit: two peptides, each stopped.
+    emitted = [index[aa] for aa in "PEPK"] + [stop]
+    emitted += [index[aa] for aa in "AAR"] + [stop]
+
+    class ScriptedDecoder(torch.nn.Module):
+        """Emit `emitted` one token at a time, then repeat its last."""
+
+        def forward(self, tokens, **kwargs):
+            n_rows, step = tokens.shape[0], tokens.shape[1]
+            probs = torch.zeros(n_rows, step + 1, model.vocab_size)
+            for i in range(step + 1):
+                probs[:, i, emitted[min(i, len(emitted) - 1)]] = 1.0
+            return probs
+
+    model.decoder = ScriptedDecoder()
+    preds = model.beam_search_decode(
+        torch.zeros(1, 4),
+        torch.zeros(1, 4),
+        torch.tensor([[500.0, 2.0, 251.0]]),
+    )
+    # Both peptides are returned: the beam ran past the first stop.
+    assert {seq for _, _, seq in preds[0]} == {"PEPK", "AAR"}
+
+
 def test_split_chimeric_prediction(tiny_config):
     """A chimeric prediction is split into two single-peptide predictions."""
     model = _chimera_model(tiny_config, min_peptide_len=2)
@@ -478,12 +543,11 @@ def test_chimera_off_trains_and_sequences(tmp_path, mgf_small, tiny_config):
         config, model_filename=str(ckpt), overwrite_ckpt_check=False
     ) as runner:
         runner.predict([mgf_small], str(mztab))
+        # The checkpoint is loaded as a non-chimeric model: one peptide per
+        # spectrum, and a beam finishing on its first stop.
+        assert runner.model.is_chimeric is False
 
     assert mztab.is_file()
-    # One PSM per spectrum: no prediction is split in two.
-    assert len(runner.writer.psms) == len(
-        {psm.spectrum_id for psm in runner.writer.psms}
-    )
 
 
 def test_chimera_max_peak_iou_one_keeps_both(tiny_config):

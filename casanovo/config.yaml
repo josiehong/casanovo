@@ -20,10 +20,14 @@ top_match: 1
 # Sequence the two co-fragmented peptides of a chimeric spectrum, joined by
 # the stop token, instead of a single peptide. Training annotations are then
 # written "PEP1+PEP2", and the loss takes the cheaper of the two peptide
-# orders so that neither is privileged. Off, Casanovo trains and sequences one
-# peptide per spectrum, as upstream. A checkpoint is tied to the setting it
-# was trained with: the vocabulary is the same either way, but a non-chimeric
-# model has never been asked to emit a second peptide.
+# orders so that neither is privileged. Every spectrum is decoded as two
+# peptides, and one the model would rather explain with a single peptide
+# comes back as two near-copies that `chimera_max_peak_iou` below reduces to
+# one. `max_peptide_len` then bounds the two peptides together, not each.
+# Off, Casanovo trains and sequences one peptide per spectrum, as upstream.
+# A checkpoint is tied to the setting it was trained with: the vocabulary is
+# the same either way, but a non-chimeric model has never been asked to emit
+# a second peptide.
 chimera: true
 # Chimeric mode only. Two peptides of one prediction that explain
 # mostly the same fragment peaks are two variants of one peptide, not two

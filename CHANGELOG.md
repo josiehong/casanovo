@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - `decoder_frames` is the CTC frame count, which `max_peptide_len` used to serve alongside its own meaning. Both are now required in the config, and `max_peptide_len` filters only the database search.
+- Chimeric mode now gives each slot a full `max_peptide_len` of frames: `max_peptide_len` defaults to 100 and `decoder_frames` to 200, so either peptide of a chimeric spectrum has the room a single-peptide decode gets. Checkpoints trained at 120 frames do not load, the frame count being architectural.
 - Custom config files need five new keys: `decoder_frames`, `inter_ctc_layers`, `inter_ctc_weight`, `muon_lr` and `muon_momentum`. Generate a fresh config with `casanovo configure` and reapply your changes to it.
 - `precursor_mass_tol` and `isotope_error_range` apply in *de novo* mode again: they set the window that precise mass control searches. `isotope_error_range` defaults to `[0, 3]`, because precursors are often picked at the +2 or +3 isotope peak.
 - `top_match` applies only to database search for now: *de novo* sequencing reports at most one peptide per spectrum.

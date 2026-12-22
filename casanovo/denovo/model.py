@@ -68,7 +68,9 @@ class Spec2Pep(pl.LightningModule):
         projected up to ``dim_model`` using a linear layer, then summed
         with the m/z encoding for each peak.
     max_peptide_len : int
-        The maximum peptide length to decode.
+        The maximum peptide length to decode. It bounds one peptide, so a
+        chimeric beam decodes for twice as many steps (`decode_steps`) and
+        a peptide past the bound is dropped by `_split_prediction`.
     residues : str | Dict[str, float]
         The amino acid dictionary and their masses. By default
         ("canonical") this is only the 20 canonical amino acids, with
@@ -275,6 +277,23 @@ class Spec2Pep(pl.LightningModule):
         )
 
     @property
+    def decode_steps(self) -> int:
+        """
+        The decoding steps one beam runs for.
+
+        ``max_peptide_len`` bounds a single peptide, so a chimeric beam,
+        which holds two of them and the stop token between them, gets twice
+        as many steps. Were it to keep the single-peptide budget, the two
+        peptides would share it and neither could reach the length a
+        non-chimeric decode allows.
+        """
+        return (
+            2 * self.max_peptide_len
+            if self.is_chimeric
+            else self.max_peptide_len
+        )
+
+    @property
     def device(self) -> torch.device:
         """
         The device on which the model is currently running.
@@ -352,9 +371,12 @@ class Spec2Pep(pl.LightningModule):
         # Get device from self for consistent placement
         device = self.device
 
-        # Sizes.
+        # Sizes. A chimeric beam carries two peptides and the stop token
+        # between them, so it decodes for twice as many steps and each
+        # peptide has the room one gets on its own (`max_peptide_len`).
         batch = mzs.shape[0]  # B
-        length = self.max_peptide_len + 1  # L
+        steps = self.decode_steps
+        length = steps + 1  # L
         vocab = self.vocab_size  # V
         beam = self.n_beams  # S
 
@@ -410,7 +432,7 @@ class Spec2Pep(pl.LightningModule):
 
         try:
             # The main decoding loop.
-            for step in range(0, self.max_peptide_len):
+            for step in range(0, steps):
                 # Track all finished beams (either terminated or stop token
                 # predicted).
                 finished_beams, discarded_beams = self._finish_beams(
@@ -972,10 +994,16 @@ class Spec2Pep(pl.LightningModule):
         predictions = []
         for start, end in spans:
             sub_tokens = pred_tokens[start:end]
-            # Drop invalid peptides: too short, or an N-terminal modification
-            # placed off the peptide's N-terminus (which would detokenize to an
-            # invalid ProForma sequence). Valid siblings are kept.
+            # Drop invalid peptides: too short, past `max_peptide_len`, or an
+            # N-terminal modification placed off the peptide's N-terminus
+            # (which would detokenize to an invalid ProForma sequence). Valid
+            # siblings are kept. A chimeric beam decodes for two peptides'
+            # worth of steps, so one peptide can run past the bound on its
+            # own; a non-chimeric beam that does the same emits no stop within
+            # its budget and is never cached, so neither is reported.
             if len(sub_tokens) < self.min_peptide_len:
+                continue
+            if len(sub_tokens) > self.max_peptide_len:
                 continue
             if not self._peptide_nterm_valid(sub_tokens):
                 continue

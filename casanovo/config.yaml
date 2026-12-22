@@ -24,7 +24,8 @@ top_match: 1
 # orders so that neither is privileged. Every spectrum is decoded as two
 # peptides, and one the model would rather explain with a single peptide
 # comes back as two near-copies that `chimera_max_peak_iou` below reduces to
-# one. `max_peptide_len` then bounds the two peptides together, not each.
+# one. `max_peptide_len` bounds each peptide, so a chimeric beam decodes for
+# twice as many steps, and its caches are four times the size.
 # Off, Casanovo trains and sequences one peptide per spectrum, as upstream.
 # A checkpoint is tied to the setting it was trained with: the vocabulary is
 # the same either way, but a non-chimeric model has never been asked to emit

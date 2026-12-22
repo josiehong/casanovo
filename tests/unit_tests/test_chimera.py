@@ -198,6 +198,89 @@ def test_chimeric_decode_yields_two_peptides(tiny_config):
     assert {seq for _, _, seq in preds[0]} == {"PEPK", "AAR"}
 
 
+def test_decode_steps_doubles_for_chimera(tiny_config):
+    """`max_peptide_len` bounds one peptide, so a chimeric beam decodes for
+    two peptides' worth of steps."""
+    model = _chimera_model(tiny_config)
+    model.max_peptide_len = 100
+    assert model.is_chimeric
+    assert model.decode_steps == 200
+
+    # The same model with a standard tokenizer keeps the single budget.
+    model.tokenizer.chimeric_separator_token = None
+    model.sync_tokenizer_attrs()
+    assert model.decode_steps == 100
+
+
+@pytest.mark.parametrize("chimeric", [True, False])
+def test_each_peptide_gets_the_single_peptide_length(tiny_config, chimeric):
+    """A chimeric beam gives each of its peptides the room one peptide gets
+    on its own: the same lengths decode in both modes."""
+    max_len = 8
+
+    def decoded(residues_each):
+        """The peptides a decode returns when each is this long."""
+        model = _chimera_model(tiny_config, min_peptide_len=2, n_beams=1)
+        if not chimeric:
+            model.tokenizer.chimeric_separator_token = None
+            model.sync_tokenizer_attrs()
+        model.tokenizer.reverse = False
+        model.max_peptide_len = max_len
+        stop, index = model.stop_token, model.tokenizer.index
+        first, second = "PEPTAMEK"[:residues_each], "SAGVTTLK"[:residues_each]
+        emitted = [index[aa] for aa in first] + [stop]
+        if chimeric:
+            emitted += [index[aa] for aa in second] + [stop]
+
+        class ScriptedDecoder(torch.nn.Module):
+            def forward(self, tokens, **kwargs):
+                n_rows, step = tokens.shape[0], tokens.shape[1]
+                probs = torch.zeros(n_rows, step + 1, model.vocab_size)
+                for i in range(step + 1):
+                    probs[:, i, emitted[min(i, len(emitted) - 1)]] = 1.0
+                return probs
+
+        model.decoder = ScriptedDecoder()
+        preds = model.beam_search_decode(
+            torch.zeros(1, 4),
+            torch.zeros(1, 4),
+            torch.tensor([[500.0, 2.0, 251.0]]),
+        )
+        expected = {first, second} if chimeric else {first}
+        return {seq for _, _, seq in preds[0]}, expected
+
+    # The longest peptide a beam can finish, in either mode. Chimerically
+    # that is each peptide, not the two of them together, which a budget of
+    # `max_peptide_len` steps could not have reached.
+    got, expected = decoded(max_len - 1)
+    assert got == expected
+
+    # One residue more and the stop token falls outside the budget, so the
+    # beam is never cached -- the same bound in both modes.
+    got, _ = decoded(max_len)
+    assert got == set()
+
+
+def test_split_prediction_drops_peptide_past_max_len(tiny_config):
+    """A chimeric beam can spend its doubled budget on one peptide; one
+    past `max_peptide_len` is dropped, as a non-chimeric beam that never
+    stops is never cached."""
+    model = _chimera_model(tiny_config, min_peptide_len=3)
+    model.tokenizer.reverse = False
+    model.max_peptide_len = 6
+    sep, index = model.chimeric_separator_idx, model.tokenizer.index
+
+    long_pep, short_pep = "PEPTAMEK", "SAGK"  # 8 > 6, and 4 <= 6
+    tokens = torch.tensor(
+        [index[aa] for aa in long_pep]
+        + [sep]
+        + [index[aa] for aa in short_pep]
+    )
+    aa_scores = np.full(len(tokens), 0.9)
+    preds = model._split_prediction(tokens, aa_scores, pep_score=0.7)
+    assert [seq for _, _, seq in preds] == [short_pep]
+
+
 @pytest.mark.parametrize("top_match,expected", [(1, 2), (2, 4)])
 def test_top_match_counts_candidate_pairs(tiny_config, top_match, expected):
     """`top_match` is a number of candidate pairs: each contributes its own

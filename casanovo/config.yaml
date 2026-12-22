@@ -88,7 +88,8 @@ chimera_max_peak_iou: 0.2
 # can share one GPU; the mass search runs one spectrum at a time, so this
 # costs little time, and predictions do not depend on it.
 predict_batch_size: 256
-# Number of PSMs for each spectrum.
+# Number of PSMs for each spectrum. Database search only for now: de novo
+# sequencing reports at most one PSM per spectrum, whatever this is set to.
 top_match: 1
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".
@@ -97,14 +98,6 @@ accelerator: "auto"
 # indicate all available devices should be used. If left empty, the appropriate
 # number will be automatically selected for based on the chosen accelerator.
 devices:
-
-
-###
-# The following parameters are unique to Casanovo's de novo sequencing mode.
-###
-
-# Number of beams used in beam search.
-n_beams: 1
 
 
 ###

@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `decoder_frames` is the CTC frame count, which `max_peptide_len` used to serve alongside its own meaning. Both are now required in the config, and `max_peptide_len` filters only the database search.
 - Custom config files need five new keys: `decoder_frames`, `inter_ctc_layers`, `inter_ctc_weight`, `muon_lr` and `muon_momentum`. Generate a fresh config with `casanovo configure` and reapply your changes to it.
 - `precursor_mass_tol` and `isotope_error_range` apply in *de novo* mode again: they set the window that precise mass control searches. `isotope_error_range` defaults to `[0, 3]`, because precursors are often picked at the +2 or +3 isotope peak.
+- `top_match` applies only to database search for now: *de novo* sequencing reports at most one peptide per spectrum.
 - Changed default gradient clipping to a norm of 2.0, in both the default and the timsTOF config.
 - Added the five new keys to the timsTOF config.
 - Upgraded minimum DepthCharge version to 0.5.0.
@@ -29,8 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `val_check_interval` now accepts a float in `[0, 1]` to validate at a fraction of each training epoch, in addition to an integer number of training steps.
 - Beam search is sped up by caching finished beams and selecting the top-scoring beam fully on the GPU.
 - `--load_all_states` was renamed to `--continue_training`. 
-- The *de novo* peptide score is now the CTC posterior of the peptide, summed over every frame alignment, instead of the product of the residue scores. Scores stay between 0 and 1 but are distributed differently, so score thresholds tuned on earlier versions need rechecking.
-- Residue scores are now the model's probability of each residue averaged over the frames CTC aligns it to, instead of the highest probability among the frames the greedy path merged into it.
+- The *de novo* peptide score is now the CTC posterior of the peptide, summed over every frame alignment, instead of the product of the residue scores. Scores stay between 0 and 1 but are distributed differently, so score thresholds tuned on earlier versions need rechecking. A peptide that cannot be aligned to the available frames keeps the product of its residue scores.
+- Residue scores are now the model's probability of each residue averaged over the frames CTC aligns it to, instead of the highest probability among the frames the greedy path merged into it. A peptide that cannot be aligned to the available frames keeps the old residue scores. As before, the score of an N-terminal modification is multiplied into that of the first residue in the mzTab output.
 - The default residue vocabulary no longer holds the combined carbamylation and ammonia-loss token `[+25.980265]-`, which had little training data, and `allowed_var_mods` no longer names it. Deamidated N and Q are replaced with D and E, and I is no longer replaced with L. A model trained with the old vocabulary still loads: its decoder rows are remapped by token name.
 - The timsTOF config states `chimera: false` and an empty `charge_range`, so it sequences one peptide per spectrum. Both would otherwise default from the packaged config, which sequences two, and its 100 decoder frames are too few for two slots.
 
@@ -50,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Removed the override that forced `accelerator: "auto"` to `"cpu"` on Apple Silicon devices.
 - Removed `train_label_smoothing`, since the CTC loss has no label smoothing. A config file that still sets it gets a warning and the value is ignored.
+- Removed `n_beams`, since CTC decoding replaced beam search. A config file that still sets it gets a warning and the value is ignored.
 
 ## [5.2.2] - 2026-11-24
 

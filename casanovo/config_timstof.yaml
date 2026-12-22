@@ -19,7 +19,8 @@ max_peptide_len: 100
 decoder_frames: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024
-# Number of PSMs for each spectrum.
+# Number of PSMs for each spectrum. Database search only for now: de novo
+# sequencing reports at most one PSM per spectrum, whatever this is set to.
 top_match: 1
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".
@@ -31,33 +32,37 @@ devices:
 
 
 ###
-# The following parameters are unique to Casanovo's de novo sequencing mode.
+# The precursor mass window, for precise mass control in de novo sequencing
+# and for candidate selection in database search.
 ###
 
-# Number of beams used in beam search.
-n_beams: 1
+# Max absolute difference allowed with respect to observed precursor m/z, in
+# ppm. Only peptides within this tolerance match the precursor.
+precursor_mass_tol: 50  # ppm
+
+# Isotopes to consider when comparing predicted and observed precursor m/z's.
+isotope_error_range: [0, 1]
+
+# Precursor charges that precise mass control considers. Empty trusts the
+# annotated charge, as a single-peptide run does; a range is for spectra
+# whose annotation may belong to the other co-isolated precursor.
+charge_range:
+
+
+###
+# The following parameter is unique to Casanovo's chimeric sequencing mode.
+###
+
+# Sequence one peptide per spectrum. Stated here rather than left to default
+# from the packaged config, which sequences two: chimeric mode splits
+# decoder_frames into two equal slots, so the 100 frames above would have to
+# be at least twice max_peptide_len and this config would not load.
+chimera: false
 
 
 ###
 # The following parameters are unique to Casanovo's database search mode.
 ###
-
-# Max absolute difference allowed with respect to observed precursor m/z.
-# Only peptides within the specified precursor m/z tolerance are considered.
-precursor_mass_tol: 50 
-
-# Isotopes to consider when comparing predicted and observed precursor m/z's.
-isotope_error_range: [0, 1]
-
-# Sequence one peptide per spectrum. Stated here rather than left to
-# default from the packaged config, which sequences two: chimeric mode
-# splits decoder_frames into two slots, so the 100 frames below would have
-# to be at least twice max_peptide_len and the config would not load.
-chimera: false
-# Trust the annotated precursor charge, as a single-peptide run does.
-# A range is for spectra whose annotation may belong to the other
-# co-isolated precursor.
-charge_range:
 
 # Enzyme for in silico digestion, used to generate candidate peptides.
 # See pyteomics.parser.expasy_rules for valid enzymes.

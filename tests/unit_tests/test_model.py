@@ -3,10 +3,8 @@ import logging
 import unittest.mock
 
 import depthcharge.tokenizers.peptides
-import einops
 import numpy as np
 import pandas as pd
-import pyteomics.proforma
 import pytest
 import torch
 
@@ -569,7 +567,6 @@ def test_train_val_step_functions():
     """Test train and validation step functions operating on batches."""
     tokenizer = depthcharge.tokenizers.peptides.MskbPeptideTokenizer()
     model = Spec2Pep(
-        n_beams=1,
         residues="massivekb",
         min_peptide_len=4,
         tokenizer=tokenizer,
@@ -928,6 +925,28 @@ def test_pmc_decode_coarse_resolution(monkeypatch):
     assert model._fits_precursor_mass(tokens, precursor_mass)
 
 
+def test_pmc_grid_holds_accumulated_rounding():
+    """A repeated residue's rounding error adds up and must still fit.
+
+    Every A rounds up by 0.003 Da on the 0.01 Da grid, so a long run of
+    them ends well above the bin of its exact mass.
+    """
+    model = _pmc_model()
+    model.precursor_mass_tol = 1.0
+    model.isotope_error_range = (0, 0)
+    aa_a, blank = model.tokenizer.index["A"], model.blank_token
+    n_res, n_frames = 43, 101
+    logits = torch.full((n_frames, model.vocab_size), -12.0)
+    logits[:, blank] = 5.0
+    logits[: 2 * n_res : 2, aa_a] = 10.0
+    mass = n_res * model.token_masses[aa_a].item() + denovo.model.H2O_MASS
+
+    result = model._pmc_decode(logits, mass)
+
+    assert result is not None
+    assert result[0] == [aa_a] * n_res
+
+
 def test_pmc_decode_emits_one_stop():
     """The stop is scored once, however tempting a second one is.
 
@@ -1237,6 +1256,67 @@ def test_ctc_marginals_match_brute_force():
     assert got[2:] == [None, None]
 
 
+def test_ctc_marginals_chunks_keep_order(monkeypatch):
+    """Splitting the batch to bound memory changes no score or its row."""
+    model = _pmc_model()
+    aa_a, aa_k = model.tokenizer.index["A"], model.tokenizer.index["K"]
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((5, 8, model.vocab_size), generator=gen)
+    targets = [[aa_a], [aa_k, aa_a, aa_k], [], [aa_a, aa_k], [aa_k] * 4]
+    whole = model._ctc_marginals(logits, targets)
+
+    # Room for two of the shorter targets, and less than the longest one.
+    monkeypatch.setattr(denovo.model, "MARGINALS_MAX_CELLS", 8 * 5 * 2)
+    chunked = model._ctc_marginals(logits, targets)
+
+    assert whole[2] is None and chunked[2] is None
+    for i in (0, 1, 3, 4):
+        assert len(chunked[i]) == len(targets[i])
+        assert np.allclose(chunked[i], whole[i])
+
+
+def test_predict_step_unalignable_keeps_greedy_scores(monkeypatch):
+    """A peptide CTC cannot align keeps the scores it was decoded with.
+
+    The middle frame's misplaced N-terminal modification is replaced by
+    its best residue, A, which leaves A A A decoded from three frames.
+    CTC needs five for it, so there is no posterior to report.
+    """
+    model = _pmc_model()
+    model.min_peptide_len = 3
+    aa_a = model.tokenizer.index["A"]
+    nterm = model.nterm_idx.tolist()[0]
+    logits = torch.full((1, 3, model.vocab_size), -10.0)
+    logits[0, :, aa_a] = torch.tensor([3.0, 2.0, 4.0])
+    logits[0, 1, nterm] = 5.0
+
+    mass = 3 * model.token_masses[aa_a].item() + denovo.model.H2O_MASS
+    monkeypatch.setattr(model, "_forward_step", lambda batch: (logits, None))
+    monkeypatch.setattr(
+        model,
+        "_process_batch",
+        lambda batch: (
+            None,
+            None,
+            torch.tensor([[mass, 2.0, 100.0]]),
+            None,
+        ),
+    )
+    (tokens,), (confs,), (stop,) = model._ctc_decode(logits)
+    assert tokens == [aa_a] * 3 and stop is None
+
+    (pred,) = model.predict_step(
+        {
+            "peak_file": ["a.mgf"],
+            "scan_id": [1],
+            "precursor_charge": torch.tensor([2]),
+            "precursor_mz": torch.tensor([100.0]),
+        }
+    )
+    assert np.allclose(pred.aa_scores, confs[::-1])
+    assert pred.peptide_score == pytest.approx(float(np.prod(confs)))
+
+
 def test_predict_step_counts_missing(monkeypatch):
     """A spectrum that decodes to no peptide is counted as missing."""
     model = _pmc_model()
@@ -1509,497 +1589,6 @@ def test_on_predict_epoch_end_aggregates(tiny_config):
     assert model.n_missing_predictions == 5
 
 
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_finish_beams(tiny_config):
-    """Finish a beam at its stop token and discard it if it is too short."""
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=4,
-        min_peptide_len=4,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-    model.tokenizer.reverse = False
-
-    batch = 1
-    length = model.max_peptide_len + 1
-    beam = model.n_beams
-    step = 3
-    device = model.device
-
-    model._batch_size = batch
-    model._beam_size = beam
-
-    vocab = len(model.tokenizer) + 1
-    scores = torch.full((batch, length, vocab, beam), torch.nan, device=device)
-    scores = einops.rearrange(scores, "B L V S -> (B S) L V")
-
-    tokens = torch.zeros(
-        batch * beam, length, dtype=torch.int64, device=device
-    )
-
-    peptides = [
-        ("PEPK", False),
-        ("PEPR", False),
-        ("PEPG", False),
-        ("PEP", True),
-    ]
-
-    for i, (pep, add_stop) in enumerate(peptides):
-        toks = model.tokenizer.tokenize(pep, add_stop=add_stop)[0]
-        tokens[i, : step + 1] = toks
-        for j in range(step + 1):
-            scores[i, j, toks[j]] = 1
-
-    finished, discarded = model._finish_beams(tokens, step)
-
-    # Last beam discarded for being too short
-    assert torch.equal(
-        finished, torch.tensor([False, False, False, True], device=device)
-    )
-    assert torch.equal(
-        discarded, torch.tensor([False, False, False, True], device=device)
-    )
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("reverse", [True, False])
-def test_invalid_n_term_mod(tiny_config, reverse):
-    """Reject misplaced and repeated N-terminal mods in either direction."""
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=4,
-        residues="massivekb",
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-
-    model.tokenizer.reverse = reverse
-    length = model.max_peptide_len + 1
-    step = 4
-    device = model.device
-    model.min_peptide_len = 3
-
-    # A reversed tokenizer emits the C-terminus first, so a valid N-terminal
-    # modification is the last token generated; an unreversed tokenizer emits
-    # it first.
-    # (peptide, should_be_discarded)
-    peptides = [
-        (["P", "E", "P", "K", "K"], False),
-        (["[Acetyl]-", "P", "E", "P", "K"], reverse),
-        (["[Acetyl]-", "[Acetyl]-", "P", "E", "P"], True),
-        (["[Acetyl]-", "P", "E", "P", "[Acetyl]-"], True),
-        (["P", "E", "P", "K", "[Acetyl]-"], not reverse),
-        (["P", "E", "P", "[Acetyl]-", "$"], not reverse),
-        (["P", "E", "[Acetyl]-", "P", "K"], True),
-    ]
-
-    tokens = torch.zeros(
-        len(peptides), length, dtype=torch.int64, device=device
-    )
-
-    # Stop the tokenizer from protecting against invalid n-term mods
-    index = model.tokenizer.index
-    index["$"] = model.tokenizer.stop_int
-    for i, (pep, _) in enumerate(peptides):
-        toks = torch.tensor([index[aa] for aa in pep], device=device)
-        tokens[i, : step + 1] = toks
-
-    expected_discarded = torch.tensor([c for _, c in peptides], device=device)
-    expected_finished = torch.tensor(
-        [pep[-1] == "$" for pep, _ in peptides], device=device
-    )
-    finished, discarded = model._finish_beams(tokens, step)
-
-    assert torch.equal(discarded, expected_discarded)
-    assert torch.equal(finished, expected_finished)
-
-
-def _nterm_beam(tokenizer, aa_tokens, max_peptide_len, device):
-    """
-    Build a single beam from a list of amino acid tokens.
-
-    Parameters
-    ----------
-    tokenizer : depthcharge.tokenizers.PeptideTokenizer
-        The tokenizer providing the token indices.
-    aa_tokens : Iterable[str]
-        The amino acid tokens, in the order the decoder would emit them.
-    max_peptide_len : int
-        The maximum peptide length, defining the width of the beam.
-    device : torch.device
-        The device on which to create the beam.
-
-    Returns
-    -------
-    torch.Tensor of shape (1, max_peptide_len + 1)
-        The zero-padded beam.
-    """
-    tokens = torch.zeros(
-        1, max_peptide_len + 1, dtype=torch.int64, device=device
-    )
-    tokens[0, : len(aa_tokens)] = torch.tensor(
-        [tokenizer.index[aa] for aa in aa_tokens], device=device
-    )
-    return tokens
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("reverse", [True, False])
-def test_n_term_mod_orientation_matches_tokenizer(tiny_config, reverse):
-    """N-term mods placed as the tokenizer emits them must be kept."""
-    config = Config(tiny_config)
-    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer(
-        residues=config.residues, reverse=reverse
-    )
-    model = Spec2Pep(n_beams=1, tokenizer=tokenizer, min_peptide_len=4)
-
-    peptide = "[Acetyl]-PEPTIDEK"
-    # Ask the tokenizer for the token order, rather than assuming one, so
-    # that this test still pins down the correct behavior if the decoding
-    # direction ever changes.
-    aa_tokens = list(tokenizer.split(peptide))
-    tokens = _nterm_beam(
-        tokenizer, aa_tokens, model.max_peptide_len, model.device
-    )
-
-    _, discarded = model._finish_beams(tokens, len(aa_tokens) - 1)
-    assert not discarded[0]
-
-    # A kept beam must decode to a valid ProForma peptidoform, since
-    # `on_predict_batch_end` parses it again to compute the precursor m/z.
-    sequence = tokenizer.detokenize(tokens)[0]
-    assert sequence == peptide
-    tokenizer.calculate_precursor_ions(sequence, torch.tensor(2))
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("reverse", [True, False])
-def test_n_term_mod_wrong_end_discarded(tiny_config, reverse):
-    """N-term mods at the opposite end of the beam must be discarded."""
-    config = Config(tiny_config)
-    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer(
-        residues=config.residues, reverse=reverse
-    )
-    model = Spec2Pep(n_beams=1, tokenizer=tokenizer, min_peptide_len=4)
-
-    peptide = "[Acetyl]-PEPTIDEK"
-    aa_tokens = list(tokenizer.split(peptide))[::-1]
-    tokens = _nterm_beam(
-        tokenizer, aa_tokens, model.max_peptide_len, model.device
-    )
-
-    _, discarded = model._finish_beams(tokens, len(aa_tokens) - 1)
-    assert discarded[0]
-
-    # Such a beam decodes to a modification trailing the sequence, which is
-    # not valid ProForma; keeping it would crash `on_predict_batch_end`. The
-    # exact exception type depends on the pyteomics version.
-    with pytest.raises((IndexError, pyteomics.proforma.ProFormaError)):
-        tokenizer.calculate_precursor_ions(
-            tokenizer.detokenize(tokens)[0], torch.tensor(2)
-        )
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("reverse", [True, False])
-def test_n_term_mod_short_beam_discarded(tiny_config, reverse):
-    """Misplaced N-term mods are caught in two-token beams as well."""
-    config = Config(tiny_config)
-    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer(
-        residues=config.residues, reverse=reverse
-    )
-    model = Spec2Pep(n_beams=1, tokenizer=tokenizer, min_peptide_len=2)
-
-    # Too short to be caught by the minimum peptide length check.
-    aa_tokens = ["[Acetyl]-", "K"] if reverse else ["K", "[Acetyl]-"]
-    tokens = _nterm_beam(
-        tokenizer, aa_tokens, model.max_peptide_len, model.device
-    )
-
-    _, discarded = model._finish_beams(tokens, 1)
-    assert discarded[0]
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_cache_finished_beams(tiny_config):
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=4,
-        residues="massivekb",
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-
-    batch = 1
-    beam = model.n_beams
-    length = 10
-    step = 3
-    device = model.device
-
-    model._batch_size = batch
-    model._beam_size = beam
-
-    vocab = len(model.tokenizer) + 1
-    scores = torch.zeros((beam, length, vocab), device=device)
-    tokens = torch.zeros((beam, length), dtype=torch.int64, device=device)
-
-    cache_tokens = torch.full(
-        (batch, beam, length, length), 0, dtype=torch.int32, device=device
-    )
-    cache_scores = torch.full(
-        (batch, beam, length, length), 0.0, dtype=scores.dtype, device=device
-    )
-
-    true_tok = model.tokenizer.tokenize("PEPR")[0]
-    tokens[1, : step + 1] = true_tok
-    scores[1, : step + 1, true_tok] = 1
-
-    finished = torch.tensor([False, True, False, False], device=device)
-    discarded = torch.tensor([False, False, False, False], device=device)
-
-    model._cache_finished_beams(
-        tokens,
-        scores,
-        step,
-        finished & ~discarded,
-        cache_tokens,
-        cache_scores,
-    )
-
-    # Valid slots have non-zero raw probabilities; unwritten slots are 0.
-    assert cache_scores[0, 1, step].any()
-    assert torch.equal(cache_tokens[0, 1, step, : step + 1], true_tok)
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_get_top_peptide_ranking(tiny_config):
-    """Select the highest-scoring peptide from unsorted cached beams."""
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        )
-    )
-
-    batch = 1
-    beam = 3
-    length = 10
-    step = 3
-    device = model.device
-
-    cache_tokens = torch.full(
-        (batch, beam, length, length), 0, dtype=torch.int32, device=device
-    )
-    cache_scores = torch.full(
-        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
-    )
-
-    seqs = ["PEPY", "PEPK", "PEPP"]
-    raw_probs = [0.93, 0.95, 0.94]
-    for b, (seq, raw) in enumerate(zip(seqs, raw_probs)):
-        toks = model.tokenizer.tokenize(seq)[0]
-        n_toks = toks.shape[0]
-        cache_tokens[0, b, step, :n_toks] = toks
-        cache_scores[0, b, step, :n_toks] = raw
-
-    result = next(model._get_top_peptide(cache_tokens, cache_scores))
-    assert result[0][2] == "PEPK"
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("topk", [1, 2, 3])
-def test_get_top_peptide_multiple(topk, tiny_config):
-    """Return the requested number of cached peptides in score order."""
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        top_match=topk,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-
-    batch = 1
-    beam = 3
-    length = 10
-    step = 3
-    device = model.device
-
-    cache_tokens = torch.full(
-        (batch, beam, length, length), 0, dtype=torch.int32, device=device
-    )
-    cache_scores = torch.full(
-        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
-    )
-
-    cache_items = [(0.9, "PEPY"), (0.8, "PEPK"), (0.7, "PEPP")]
-    for b, (score, seq) in enumerate(cache_items):
-        toks = model.tokenizer.tokenize(seq)[0]
-        n_toks = toks.shape[0]
-        cache_tokens[0, b, step, :n_toks] = toks
-        cache_scores[0, b, step, :n_toks] = score
-
-    result = next(model._get_top_peptide(cache_tokens, cache_scores))
-    assert len(result) == topk
-    for i in range(topk):
-        assert result[i][2] == cache_items[i][1]
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-@pytest.mark.parametrize("reverse", [True, False])
-def test_get_top_peptide_reverse(reverse, tiny_config):
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        )
-    )
-
-    model.tokenizer.reverse = reverse
-
-    batch = 1
-    beam = 1
-    length = 10
-    step = 1
-    device = model.device
-
-    cache_tokens = torch.full(
-        (batch, beam, length, length), 0, dtype=torch.int32, device=device
-    )
-    cache_scores = torch.full(
-        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
-    )
-
-    toks = model.tokenizer.tokenize("PE")[0]
-    n_toks = toks.shape[0]
-    cache_tokens[0, 0, step, :n_toks] = toks
-    cache_scores[0, 0, step, :n_toks] = 1.0
-
-    result = list(model._get_top_peptide(cache_tokens, cache_scores))
-
-    assert len(result) == 1
-    assert len(result[0]) == 1
-    assert isinstance(result[0][0][2], str)  # string peptide
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_get_topk_beams(tiny_config):
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=1,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-    batch = 2
-    step = 4
-    beam = model.n_beams
-    device = model.device
-
-    model._batch_size = batch
-    model._beam_size = beam
-    model._cumulative_masses = torch.zeros(batch * beam, device=device)
-
-    length = model.max_peptide_len + 1
-    vocab = len(model.tokenizer) + 1
-
-    scores = torch.zeros((batch * beam, length, vocab), device=device)
-    tokens = torch.zeros(
-        (batch * beam, length), dtype=torch.int64, device=device
-    )
-
-    scores[:, step, :4] = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device)
-    finished = torch.tensor([True, False], device=device)
-    new_tokens, _ = model._get_topk_beams(
-        tokens, scores, finished, batch, step
-    )
-
-    # only second beam should extend
-    assert not torch.equal(new_tokens[0], new_tokens[1])
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_beam_search_decode_early_termination(tiny_config):
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=1,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-
-    model.max_peptide_len = 0
-    mzs = ints = torch.zeros(1, 5, device=model.device)
-    precursors = torch.tensor(
-        [[469.25364, 2.0, 235.63410]], device=model.device
-    )
-
-    assert len(list(model.beam_search_decode(mzs, ints, precursors))[0]) == 0
-
-
-@pytest.mark.skip(reason="No Beam Search in Non-AR Model")
-def test_duplicate_peptide_scores(tiny_config):
-    """Preserve equal peptide scores when caching finished beams."""
-    config = Config(tiny_config)
-    model = Spec2Pep(
-        n_beams=1,
-        min_peptide_len=3,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=config.residues
-        ),
-    )
-
-    batch = 2
-    beam = model.n_beams
-    device = model.device
-
-    model._batch_size = batch
-    model._beam_size = beam
-    model._cumulative_masses = torch.zeros(batch * beam, device=device)
-
-    length = model.max_peptide_len + 1
-    vocab = len(model.tokenizer) + 1
-    step = 4
-
-    scores = torch.zeros((batch * beam, length, vocab), device=device)
-    scores[:, : step + 1, :] = torch.rand(1, device=device)
-
-    tokens = torch.zeros(
-        (batch * beam, length), dtype=torch.int64, device=device
-    )
-    tokens[:, :step] = torch.randint(
-        1, vocab, (batch * beam, step), device=device
-    )
-
-    cache_tokens = torch.full(
-        (batch, beam, length, length), 0, dtype=torch.int32, device=device
-    )
-    cache_scores = torch.full(
-        (batch, beam, length, length), 0.0, dtype=scores.dtype, device=device
-    )
-
-    model._cache_finished_beams(
-        tokens,
-        scores,
-        step,
-        torch.ones(batch * beam, dtype=torch.bool, device=device),
-        cache_tokens,
-        cache_scores,
-    )
-
-    # All beams used identical scores, so every cached candidate should have
-    # the same peptide score.
-    for i in range(batch):
-        cached_scores = cache_scores[i, :, step, : step + 1]
-        cached_mask = cached_scores.any(dim=-1)
-        vals = cached_scores[cached_mask].sum(dim=-1)
-        assert cached_mask.sum() == beam
-        assert torch.allclose(vals, vals[0])
-
-
 def test_db_spec2pep_forward_no_cache(tiny_config):
     """Scoring a candidate needs the cache, so refuse without it.
 
@@ -2031,7 +1620,6 @@ def test_validation_step_logs_per_file():
     """validation_step logs per-file CTCLoss; aggregate only for main loaders."""
     tokenizer = depthcharge.tokenizers.peptides.MskbPeptideTokenizer()
     model = Spec2Pep(
-        n_beams=1,
         residues="massivekb",
         min_peptide_len=4,
         tokenizer=tokenizer,

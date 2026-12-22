@@ -58,6 +58,9 @@ PMC_RESOLUTION = 0.01
 PMC_MASS_GUARD = 0.1
 PMC_MAX_POINTER_BYTES = 1_000_000_000
 PMC_MIN_EMIT_PROB = 1e-4
+# Alignment cells (spectra x frames x extended target width) that residue
+# scoring holds at once, in several float64 arrays of 32 MB each.
+MARGINALS_MAX_CELLS = 4_000_000
 
 
 class Decoded(NamedTuple):
@@ -142,10 +145,9 @@ class Spec2Pep(pl.LightningModule):
         coarser discretization for heavy precursors (see `_pmc_decode`).
     min_peptide_len : int
         The minimum length of predicted peptides.
-    n_beams : int
-        Number of beams used during beam search decoding.
     top_match : int
-        Number of PSMs to return for each spectrum.
+        Number of PSMs to return for each spectrum. Used by database
+        search only: CTC decoding returns at most one.
     n_log : int
         The number of epochs to wait between logging messages.
     warmup_iters : int
@@ -206,7 +208,6 @@ class Spec2Pep(pl.LightningModule):
         isolation_window_width: Optional[float] = None,
         isolation_window_offset: float = 0.0,
         min_peptide_len: int = 6,
-        n_beams: int = 1,
         top_match: int = 1,
         n_log: int = 10,
         warmup_iters: int = 100_000,
@@ -319,7 +320,6 @@ class Spec2Pep(pl.LightningModule):
         self.isolation_window_width = isolation_window_width
         self.isolation_window_offset = isolation_window_offset
         self.min_peptide_len = min_peptide_len
-        self.n_beams = n_beams
         self.top_match = top_match
 
         # Chimeric sequencing: the decoder frames are split into two slots,
@@ -829,15 +829,17 @@ class Spec2Pep(pl.LightningModule):
             target_lengths.to(device),
         )
 
+        # One transfer for the batch rather than one per spectrum.
+        probabilities = torch.exp(-loss).tolist()
         posteriors = []
-        for i, target in enumerate(targets):
+        for target, probability in zip(targets, probabilities):
             # `zero_infinity` turns an unalignable target's infinite loss
             # into zero, which would come back as a probability of one.
             # Those are refused here rather than reported.
             if not target or self._frames_needed(target) > n_frames:
                 posteriors.append(None)
             else:
-                posteriors.append(float(torch.exp(-loss[i]).item()))
+                posteriors.append(probability)
         return posteriors
 
     def _ctc_marginals(
@@ -872,6 +874,9 @@ class Spec2Pep(pl.LightningModule):
         Standard forward-backward over the extended targets
         ``[blank, y0, blank, y1, ..., blank]`` in log space, batched
         across spectra and extended positions and looped over frames.
+        Spectra are taken in order of target length, in chunks of at most
+        ``MARGINALS_MAX_CELLS`` alignment cells, so that one long peptide
+        does not set the width, and the memory, for the whole batch.
 
         Parameters
         ----------
@@ -894,26 +899,58 @@ class Spec2Pep(pl.LightningModule):
             if target and self._frames_needed(target) <= n_frames
         ]
         out: List[Optional[List[float]]] = [None] * len(targets)
-        if not rows:
-            return out
-
         # Float64, and on the CPU under MPS, as in `_ctc_posteriors`.
         if logits.device.type == "mps":
             logits = logits.cpu()
-        log_probs = logits[rows].double().log_softmax(-1)  # (B, T, V)
-        device, blank = log_probs.device, self.blank_token
-        n_rows = len(rows)
-        lengths = torch.tensor(
-            [2 * len(targets[i]) + 1 for i in rows], device=device
-        )
-        width = int(lengths.max())
-        extended = torch.full(
-            (n_rows, width), blank, dtype=torch.long, device=device
-        )
-        for r, i in enumerate(rows):
-            extended[r, 1 : 2 * len(targets[i]) : 2] = torch.tensor(
-                targets[i], dtype=torch.long, device=device
+        # Longest first, so a chunk's first target sets its width.
+        rows.sort(key=lambda i: len(targets[i]), reverse=True)
+        while rows:
+            width = 2 * len(targets[rows[0]]) + 1
+            size = max(1, MARGINALS_MAX_CELLS // (n_frames * width))
+            chunk, rows = rows[:size], rows[size:]
+            confidences = self._ctc_marginals_chunk(
+                logits[chunk].double().log_softmax(-1),
+                [targets[i] for i in chunk],
             )
+            for i, confidence in zip(chunk, confidences):
+                out[i] = confidence
+        return out
+
+    def _ctc_marginals_chunk(
+        self, log_probs: torch.Tensor, targets: List[List[int]]
+    ) -> List[Optional[List[float]]]:
+        """
+        The forward-backward of `_ctc_marginals` for one chunk of spectra.
+
+        Parameters
+        ----------
+        log_probs : torch.Tensor of shape (n_spectra, n_frames, n_tokens)
+            The frame log-probabilities, in float64.
+        targets : List[List[int]]
+            The tokens to score per spectrum: non-empty, and alignable to
+            the frames.
+
+        Returns
+        -------
+        List[Optional[List[float]]]
+            One confidence per entry of each target, or None where no
+            alignment has a finite probability.
+        """
+        device, blank = log_probs.device, self.blank_token
+        n_rows, n_frames, _ = log_probs.shape
+        lengths = torch.tensor(
+            [2 * len(target) + 1 for target in targets], device=device
+        )
+        width = max(2 * len(target) + 1 for target in targets)
+        extended = torch.tensor(
+            [
+                [blank]
+                + [s for token in target for s in (token, blank)]
+                + [blank] * (width - 2 * len(target) - 1)
+                for target in targets
+            ],
+            device=device,
+        )
         position = torch.arange(width, device=device)
         valid = position < lengths[:, None]
         # A move s-2 -> s skips the blank between: legal onto a token that
@@ -979,10 +1016,14 @@ class Spec2Pep(pl.LightningModule):
         # the alignments place it at. Odd positions hold the tokens.
         token_probs = emit.exp()
         confidence = (weight * token_probs).sum(1) / weight.sum(1)
-        for r, i in enumerate(rows):
-            if torch.isfinite(total[r]):
-                out[i] = confidence[r, 1 : 2 * len(targets[i]) : 2].tolist()
-        return out
+        # One transfer for the chunk rather than one per spectrum.
+        finite = torch.isfinite(total).tolist()
+        return [
+            row[: len(target)] if ok else None
+            for row, ok, target in zip(
+                confidence[:, 1::2].tolist(), finite, targets
+            )
+        ]
 
     def _warn_if_infeasible(
         self,
@@ -1285,14 +1326,12 @@ class Spec2Pep(pl.LightningModule):
         # Mass discretization. The pointer table is the memory
         # bottleneck, so pick the finest resolution whose table fits in
         # PMC_MAX_POINTER_BYTES rather than giving up on mass control
-        # for heavy precursors. The guard widens the mass axis to hold
-        # accumulated rounding, which grows with the resolution and the
-        # number of emissions; acceptance tests the exact mass.
-        base = self._slot_windows(
+        # for heavy precursors. Acceptance tests the exact mass.
+        axis_windows = self._slot_windows(
             precursor_mass, precursor_mz, precursor_charge, PMC_MASS_GUARD
         )
-        hi_base = max((hi for _, _, hi in base), default=0.0)
-        if hi_base <= 0:
+        hi_max = max((hi for _, _, hi in axis_windows), default=0.0)
+        if hi_max <= 0:
             return None
         # An unbounded window constrains nothing: precursor_mass_tol is
         # "inf", which is how PMC is turned off. Bail out rather than build
@@ -1300,15 +1339,15 @@ class Spec2Pep(pl.LightningModule):
         # inf and whose bin count would be NaN. Only an empty greedy
         # peptide reaches here under an infinite tolerance, since a
         # non-empty one already "fits" and predict_step skips the search.
-        if not np.isfinite(hi_base):
+        if not np.isfinite(hi_max):
             return None
         max_bins = max(4, PMC_MAX_POINTER_BYTES // (n_frames * vocab))
-        resolution = max(PMC_RESOLUTION, hi_base / (max_bins - 2))
-        guard = max(PMC_MASS_GUARD, float(np.sqrt(n_frames)) * resolution)
-        axis_windows = self._slot_windows(
-            precursor_mass, precursor_mz, precursor_charge, guard
-        )
-        hi_max = max(hi for _, _, hi in axis_windows)
+        resolution = max(PMC_RESOLUTION, hi_max / (max_bins - 2))
+        # Each emission rounds by up to half a bin, and a repeated residue
+        # rounds the same way every time, so the errors add up rather than
+        # cancel: reserve half a bin per frame, plus three for the stop's
+        # step and the rounding of the axis itself.
+        headroom = (n_frames + 1) // 2 + 3
         # What the readout accepts: the true windows, unguarded. The
         # states carry exact masses, so this is the same predicate
         # `_matching_window` applies to the finished peptide.
@@ -1328,14 +1367,13 @@ class Spec2Pep(pl.LightningModule):
         # emitted one runs one bin above a path of the same mass that did
         # not, so the axis needs the room.
         zero_bin = int(np.ceil(max(0.0, -neg_mass) / resolution)) + 1
-        n_bins = zero_bin + int(hi_max / resolution) + 3
+        n_bins = zero_bin + int(hi_max / resolution) + headroom
         if n_bins > max_bins:
-            # The widened guard pushed the table back over budget. The
-            # offset bins have to come out of the budget too, so solve for
-            # the resolution with them already reserved.
-            resolution = hi_max / max(1, max_bins - zero_bin - 3)
+            # The offset and headroom bins have to come out of the budget
+            # too, so solve for the resolution with them already reserved.
+            resolution = hi_max / max(1, max_bins - zero_bin - headroom)
             zero_bin = int(np.ceil(max(0.0, -neg_mass) / resolution)) + 1
-            n_bins = zero_bin + int(hi_max / resolution) + 3
+            n_bins = zero_bin + int(hi_max / resolution) + headroom
         # The floor of four bins above can still leave the table over
         # budget for very long frame counts. Decline the search then;
         # the caller keeps the greedy peptide.
@@ -2382,9 +2420,14 @@ class Spec2Pep(pl.LightningModule):
         # PMC peptide gets the same treatment as a greedy one, and after
         # `_ctc_posteriors`, which reads `stops` as a presence flag before
         # the stop's own confidence is replaced below. An unalignable
-        # target keeps its greedy confidences.
+        # target keeps its greedy confidences, and a peptide too short to
+        # be reported is not scored at all.
         targets = [
-            list(tokens) + ([self.stop_token] if stop is not None else [])
+            (
+                list(tokens) + ([self.stop_token] if stop is not None else [])
+                if len(tokens) >= self.min_peptide_len
+                else []
+            )
             for tokens, stop in zip(sequences, stops)
         ]
         for i, marginal in enumerate(self._ctc_marginals(logits, targets)):

@@ -66,10 +66,13 @@ max_peptide_len: 100
 decoder_frames: 200
 # Sequence the two co-fragmented peptides of a chimeric spectrum, one in each
 # half of the decoder frames, instead of a single peptide across all of them.
-# Training annotations are then written "PEP1:PEP2", and a spectrum annotated
-# with one peptide trains the second half to stay empty. Needs charge_range
-# set: the two co-isolated precursors rarely share the annotated charge, so
-# each half has to find its own.
+# Training annotations are then written "PEP1:PEP2". A spectrum annotated with
+# one peptide leaves the other half free rather than training it empty: naming
+# one peptide is not evidence the spectrum held one, and training the half
+# silent would suppress the second peptides this mode exists to find. It is
+# only pushed off repeating the annotated peptide (CHIMERA_REPEL_MARGIN in
+# denovo/model.py). Needs charge_range set: the two co-isolated precursors
+# rarely share the annotated charge, so each half has to find its own.
 chimera: true
 # Chimeric mode only. Two predictions on one spectrum that explain mostly the
 # same fragment peaks are two variants of one peptide, not two peptides. Each

@@ -12,7 +12,12 @@ from depthcharge.tokenizers import PeptideTokenizer
 from casanovo.config import Config
 from casanovo.data import ms_io, psm
 from casanovo.denovo.chimera import ChimeraTokenizer, MskbChimeraTokenizer
-from casanovo.denovo.model import H2O_MASS, PROTON_MASS, Spec2Pep
+from casanovo.denovo.model import (
+    CHIMERA_REPEL_MARGIN,
+    H2O_MASS,
+    PROTON_MASS,
+    Spec2Pep,
+)
 from casanovo.denovo.model_runner import ModelRunner
 
 
@@ -308,7 +313,7 @@ def test_chimera_loss_takes_the_better_assignment():
     torch.manual_seed(0)
     pred = torch.randn(2, model.decoder_frames + 1, model.vocab_size)
 
-    loss, _, _ = model._chimera_loss(
+    loss, _, _, _ = model._chimera_loss(
         pred, [], {"seq": truth_a, "seq_2": truth_b}
     )
 
@@ -351,7 +356,7 @@ def test_an_unlabelled_slot_is_free():
     model = _model()
     peptide, empty, pred = _one_labelled_peptide(model)
 
-    loss, _, _ = model._chimera_loss(
+    loss, _, _, _ = model._chimera_loss(
         pred, [], {"seq": peptide, "seq_2": empty}
     )
 
@@ -374,7 +379,7 @@ def test_the_free_slot_gets_no_gradient():
     peptide, empty, pred = _one_labelled_peptide(model)
     pred.requires_grad_(True)
 
-    loss, _, _ = model._chimera_loss(
+    loss, _, _, _ = model._chimera_loss(
         pred, [], {"seq": peptide, "seq_2": empty}
     )
     loss.backward()
@@ -396,10 +401,10 @@ def test_an_unlabelled_slot_keeps_the_loss_symmetric():
     model = _model()
     peptide, empty, pred = _one_labelled_peptide(model)
 
-    first, _, _ = model._chimera_loss(
+    first, _, _, _ = model._chimera_loss(
         pred, [], {"seq": peptide, "seq_2": empty}
     )
-    second, _, _ = model._chimera_loss(
+    second, _, _, _ = model._chimera_loss(
         pred, [], {"seq": empty, "seq_2": peptide}
     )
 
@@ -425,8 +430,8 @@ def test_intermediates_reuse_the_final_assignment():
         for _ in range(2)
     ]
 
-    alone, no_aux, _ = model._chimera_loss(pred, [], batch)
-    combined, aux, _ = model._chimera_loss(pred, intermediates, batch)
+    alone, no_aux, _, _ = model._chimera_loss(pred, [], batch)
+    combined, aux, _, _ = model._chimera_loss(pred, intermediates, batch)
 
     assert no_aux is None
     assert aux is not None
@@ -738,7 +743,7 @@ def test_per_spectrum_loss_averages_to_the_logged_loss():
     model = _model()
     batch, pred = _mixed_batch(model)
 
-    loss, _, per_spectrum = model._chimera_loss(pred, [], batch)
+    loss, _, per_spectrum, _ = model._chimera_loss(pred, [], batch)
 
     assert per_spectrum.shape == (2,)
     assert torch.allclose(per_spectrum.mean(), loss)
@@ -748,7 +753,7 @@ def test_the_validation_split_separates_the_two_kinds(monkeypatch):
     """Each kind is logged with its own mean and its own count."""
     model = _model()
     batch, pred = _mixed_batch(model)
-    _, _, per_spectrum = model._chimera_loss(pred, [], batch)
+    _, _, per_spectrum, _ = model._chimera_loss(pred, [], batch)
 
     logged = {}
 
@@ -773,7 +778,7 @@ def test_a_batch_of_one_kind_logs_only_that_kind(monkeypatch):
     model = _model()
     peptide, empty, pred = _one_labelled_peptide(model)
     batch = {"seq": peptide, "seq_2": empty}
-    _, _, per_spectrum = model._chimera_loss(pred, [], batch)
+    _, _, per_spectrum, _ = model._chimera_loss(pred, [], batch)
 
     logged = []
     monkeypatch.setattr(
@@ -1169,3 +1174,124 @@ def test_pmc_decode_recovers_a_wrong_annotated_charge():
     # range is inert and the annotated charge stands.
     model.charge_range = (2, 6)
     assert model._pmc_decode(logits, wrong_mass) is None
+
+
+# --- the duplication penalty (CHIMERA_REPEL_MARGIN) --------------------
+
+
+def _single_batch(model, peptide="PEPTIDEK"):
+    """One spectrum, one annotated peptide, so one slot is left free."""
+    truth_a = model.tokenizer.tokenize([peptide], add_stop=True)
+    return {"seq": truth_a, "seq_2": torch.zeros_like(truth_a)}, truth_a
+
+
+def _emitting(model, tokens, n_frames, confidence=12.0):
+    """Logits for one slot that emit ``tokens`` and then blanks."""
+    scores = torch.zeros(n_frames, model.vocab_size)
+    scores[:, model.blank_token] = confidence
+    for frame, token in enumerate(tokens):
+        scores[frame, model.blank_token] = 0.0
+        scores[frame, token] = confidence
+    return scores
+
+
+def _slots(model, slot_a, slot_b):
+    """One spectrum's prediction, built from its two slots."""
+    return torch.cat([slot_a, slot_b]).unsqueeze(0)
+
+
+def _repel(model, slot_a, slot_b, batch):
+    return model._chimera_loss(_slots(model, slot_a, slot_b), [], batch)[3]
+
+
+def test_a_duplicated_free_slot_pays_the_penalty():
+    """Both slots emitting the annotated peptide is the case this targets."""
+    model = _model()
+    batch, truth = _single_batch(model)
+    tokens = [int(t) for t in truth[0] if t]
+    width_a = model.chimera_split
+    width_b = model.decoder_frames + 1 - width_a
+
+    duplicate = _repel(
+        model,
+        _emitting(model, tokens, width_a),
+        _emitting(model, tokens, width_b),
+        batch,
+    )
+    # Both slots explain the peptide equally well, so the gap is ~0 and the
+    # hinge pays out in full.
+    assert float(duplicate.gap) == pytest.approx(0.0, abs=1e-3)
+    assert float(duplicate.penalty) == pytest.approx(
+        CHIMERA_REPEL_MARGIN, abs=1e-3
+    )
+
+
+def test_a_free_slot_doing_something_else_pays_nothing():
+    """The term penalises duplication, not the presence of a prediction."""
+    model = _model()
+    batch, truth = _single_batch(model)
+    tokens = [int(t) for t in truth[0] if t]
+    other = [t for t in range(1, model.vocab_size - 1) if t not in tokens][:4]
+    width_a = model.chimera_split
+    width_b = model.decoder_frames + 1 - width_a
+
+    distinct = _repel(
+        model,
+        _emitting(model, tokens, width_a),
+        _emitting(model, other, width_b),
+        batch,
+    )
+    assert float(distinct.gap) > CHIMERA_REPEL_MARGIN
+    assert float(distinct.penalty) == pytest.approx(0.0)
+
+
+def test_two_annotated_peptides_are_left_alone():
+    """A spectrum naming both peptides has no free slot to push."""
+    model = _model()
+    batch, pred = _mixed_batch(model)
+    chimeric = {k: v[:1] for k, v in batch.items()}
+
+    repel = model._chimera_loss(pred[:1], [], chimeric)[3]
+
+    assert float(repel.penalty) == pytest.approx(0.0)
+
+
+def test_the_penalty_stays_out_of_the_reported_loss():
+    """`valid_CTCLoss` has to remain the quantity earlier runs reported."""
+    model = _model()
+    batch, truth = _single_batch(model)
+    tokens = [int(t) for t in truth[0] if t]
+    width_a = model.chimera_split
+    width_b = model.decoder_frames + 1 - width_a
+    pred = _slots(
+        model,
+        _emitting(model, tokens, width_a),
+        _emitting(model, tokens, width_b),
+    )
+
+    loss, _, per_spectrum, repel = model._chimera_loss(pred, [], batch)
+
+    assert float(repel.penalty) > 0.0
+    assert torch.allclose(loss, per_spectrum.mean())
+
+
+def test_the_penalty_does_not_push_the_assigned_slot():
+    """`assigned` is detached, so only the free slot feels this gradient."""
+    model = _model()
+    batch, truth = _single_batch(model)
+    tokens = [int(t) for t in truth[0] if t]
+    width_a = model.chimera_split
+    width_b = model.decoder_frames + 1 - width_a
+    slot_a = _emitting(model, tokens, width_a).requires_grad_(True)
+    slot_b = _emitting(model, tokens, width_b).requires_grad_(True)
+
+    repel = _repel(model, slot_a, slot_b, batch)
+    repel.penalty.backward()
+
+    # The assigned slot is whichever explains the peptide better; the other
+    # is the one this term is for. Exactly one of them carries gradient.
+    carried = [
+        slot is not None and bool(slot.abs().sum() > 0)
+        for slot in (slot_a.grad, slot_b.grad)
+    ]
+    assert carried.count(True) == 1, carried

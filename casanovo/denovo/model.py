@@ -62,6 +62,46 @@ PMC_MIN_EMIT_PROB = 1e-4
 # scoring holds at once, in several float64 arrays of 32 MB each.
 MARGINALS_MAX_CELLS = 4_000_000
 
+# Chimeric training only, and only on spectra whose annotation names ONE
+# peptide (`_chimera_loss`). Such a spectrum leaves one slot free, and the
+# cheapest thing the free slot can do is repeat the labelled peptide, which
+# `chimera_max_peak_iou` then throws away at decode time. These push the free
+# slot off that answer: the loss gains
+# `relu(REPEL_MARGIN - gap) * REPEL_WEIGHT`, where `gap` is how much worse the
+# free slot explains the labelled peptide than the assigned slot does, in nats
+# per residue. Zero gap means the two slots are saying the same thing.
+#
+# This penalises DUPLICATION, not the presence of a second peptide: any other
+# peptide costs the free slot nothing, so it does not teach the model to
+# suppress the unannotated second peptides this branch exists to find. That is
+# the distinction `_chimera_loss` turns on, and its comment on `present_a` has
+# the argument in full.
+#
+# Hard-coded rather than configured, for a trial branch: a checkpoint carries
+# no new hyperparameter and no config in the wild is invalidated. Sweeping
+# means editing these, so record the values in the run's log entry.
+#
+# The margin is a guess until the gap has been measured on a trained model;
+# `train_CTCLoss_repel_gap` logs its batch mean so the histogram can be read
+# off a validation pass. Too large a margin invites the free slot into the
+# all-blank solution, which satisfies the hinge and is the suppression this
+# is meant to avoid -- watch the blank fraction when raising it.
+CHIMERA_REPEL_MARGIN = 0.5
+CHIMERA_REPEL_WEIGHT = 1.0
+
+
+class ChimeraRepel(NamedTuple):
+    """The repulsion term and the quantity it is a hinge on.
+
+    ``penalty`` enters the optimizer's objective; ``gap`` is logged, and
+    is the mean over single-peptide spectra of how much worse the free
+    slot explains the labelled peptide, in nats per residue. A gap at or
+    under zero means the free slot is a duplicate.
+    """
+
+    penalty: torch.Tensor
+    gap: torch.Tensor
+
 
 class Decoded(NamedTuple):
     """One spectrum's peptide, as a decoder returns it.
@@ -533,10 +573,12 @@ class Spec2Pep(pl.LightningModule):
             return scores, seqs, intermediates
         return scores, seqs
 
-    def _ctc_losses(
-        self, batch: Dict[str, torch.Tensor]
-    ) -> Tuple[
-        torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor
+    def _ctc_losses(self, batch: Dict[str, torch.Tensor]) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        torch.Tensor,
+        Optional[ChimeraRepel],
     ]:
         """
         Compute the CTC losses for a batch.
@@ -557,19 +599,24 @@ class Spec2Pep(pl.LightningModule):
         total : torch.Tensor
             The objective the optimizer sees: ``loss`` mixed with the
             intermediate CTC loss when ``inter_ctc_layers`` is set, else
-            ``loss`` itself.
+            ``loss`` itself, plus the chimeric duplication penalty at
+            ``CHIMERA_REPEL_WEIGHT``.
         aux : Optional[torch.Tensor]
             The mean intermediate CTC loss, or ``None`` without
             intermediate layers.
         per_spectrum : torch.Tensor of shape (n_spectra,)
             The final layer's loss of each spectrum, which averages to
             ``loss``.
+        repel : Optional[ChimeraRepel]
+            The duplication penalty already folded into ``total``, and
+            the gap it hinges on, or ``None`` outside chimeric mode.
         """
         pred, truth, intermediates = self._forward_step(
             batch, return_intermediates=True
         )
+        repel = None
         if self.chimera:
-            loss, aux, per_spectrum = self._chimera_loss(
+            loss, aux, per_spectrum, repel = self._chimera_loss(
                 pred, intermediates, batch
             )
         else:
@@ -577,11 +624,14 @@ class Spec2Pep(pl.LightningModule):
                 pred, intermediates, truth
             )
         if aux is None:
-            return loss, loss, None, per_spectrum
-        total = (1 - self.inter_ctc_weight) * loss + (
-            self.inter_ctc_weight * aux
-        )
-        return loss, total, aux, per_spectrum
+            total = loss
+        else:
+            total = (1 - self.inter_ctc_weight) * loss + (
+                self.inter_ctc_weight * aux
+            )
+        if repel is not None:
+            total = total + CHIMERA_REPEL_WEIGHT * repel.penalty
+        return loss, total, aux, per_spectrum, repel
 
     def _log_ctc_losses(
         self,
@@ -589,6 +639,7 @@ class Spec2Pep(pl.LightningModule):
         loss: torch.Tensor,
         total: torch.Tensor,
         aux: Optional[torch.Tensor],
+        repel: Optional[ChimeraRepel] = None,
         **log_kwargs,
     ) -> None:
         """
@@ -617,6 +668,14 @@ class Spec2Pep(pl.LightningModule):
                 f"{prefix}_CTCLoss_intermediate", aux.detach(), **log_kwargs
             )
             self.log(f"{prefix}_CTCLoss_total", total.detach(), **log_kwargs)
+        if repel is not None:
+            # The penalty is what the objective carries; the gap is what
+            # sets CHIMERA_REPEL_MARGIN, so both are recorded. A penalty
+            # at the margin means the free slot is duplicating outright.
+            self.log(
+                f"{prefix}_CTCLoss_repel", repel.penalty.detach(), **log_kwargs
+            )
+            self.log(f"{prefix}_CTCLoss_repel_gap", repel.gap, **log_kwargs)
 
     def training_step(
         self,
@@ -640,7 +699,7 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the training step.
         """
-        loss, total, aux, per_spectrum = self._ctc_losses(batch)
+        loss, total, aux, per_spectrum, repel = self._ctc_losses(batch)
         # add_dataloader_idx=False: with several validation files (upstream
         # v5.2's per-file validation) Lightning would otherwise append
         # "/dataloader_idx_N" to every key, and the checkpoint monitor would
@@ -652,7 +711,7 @@ class Spec2Pep(pl.LightningModule):
             sync_dist=True,
             batch_size=per_spectrum.shape[0],
         )
-        self._log_ctc_losses("train", loss, total, aux, **log_kwargs)
+        self._log_ctc_losses("train", loss, total, aux, repel, **log_kwargs)
         self._log_chimeric_split("train", per_spectrum, batch)
         return total
 
@@ -1115,7 +1174,9 @@ class Spec2Pep(pl.LightningModule):
         pred: torch.Tensor,
         intermediates: List[torch.Tensor],
         batch: Dict[str, torch.Tensor],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[
+        torch.Tensor, Optional[torch.Tensor], torch.Tensor, ChimeraRepel
+    ]:
         """
         The CTC loss of two peptides, one per slot of decoder frames.
 
@@ -1131,6 +1192,12 @@ class Spec2Pep(pl.LightningModule):
         model is never trained to stay silent in it. See the comment on
         ``present_a`` below for why.
 
+        It is still pushed off the one answer that cannot be right: a
+        repeat of the labelled peptide. ``CHIMERA_REPEL_MARGIN`` and the
+        ``repulsion`` helper below carry that term, which costs no extra
+        CTC call because the free slot's score is the assignment the
+        minimum discards.
+
         Parameters
         ----------
         pred : torch.Tensor of shape (n_spectra, n_frames, n_tokens)
@@ -1142,10 +1209,16 @@ class Spec2Pep(pl.LightningModule):
 
         Returns
         -------
-        Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
+        Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor,
+              ChimeraRepel]
             The final layer's loss, the mean loss over the
-            intermediate CTC layers or None when there are none, and the
-            final layer's loss per spectrum, which averages to the first.
+            intermediate CTC layers or None when there are none, the
+            final layer's loss per spectrum, which averages to the first,
+            and the duplication penalty with the gap it hinges on. The
+            penalty is NOT in the first value: it belongs to the
+            objective, which ``_ctc_losses`` assembles, and leaving it
+            out keeps the reported CTC loss the quantity it has always
+            been.
         """
         truth_a = batch["seq"]
         truth_b = batch["seq_2"].to(truth_a.device)
@@ -1196,18 +1269,58 @@ class Spec2Pep(pl.LightningModule):
             )
             return direct, swapped
 
+        # Exactly one annotated peptide: one slot is assigned it and the
+        # other is free. Spectra naming two are left alone -- there the two
+        # targets already pull the slots apart, and `max - min` is the cost
+        # of the wrong assignment, not of duplication.
+        single = ((present_a + present_b) == 1).to(pred.dtype)
+
+        def repulsion(direct, swapped, swap):
+            """How hard to push the free slot off the labelled peptide.
+
+            Both terms are already computed: with one target present, one
+            of `direct` and `swapped` IS the assigned slot's cost and the
+            other IS the free slot's cost of the same peptide, so the gap
+            between them needs no further CTC call.
+
+            The assigned side is detached: this term is about where the
+            free slot goes, and letting it widen the gap by making the
+            assigned slot worse would fight the loss it is added to.
+            """
+            assigned = torch.where(swap, swapped, direct)
+            free = torch.where(swap, direct, swapped)
+            gap = (free - assigned.detach()) / total_len
+            n_single = single.sum().clamp(min=1)
+            return ChimeraRepel(
+                penalty=(torch.relu(CHIMERA_REPEL_MARGIN - gap) * single).sum()
+                / n_single,
+                gap=(gap * single).sum().detach() / n_single,
+            )
+
         direct, swapped = assignments(pred)
         swap = swapped < direct
         per_spectrum = torch.where(swap, swapped, direct) / total_len
         loss = per_spectrum.mean()
+        repel = repulsion(direct, swapped, swap)
         if not intermediates:
-            return loss, None, per_spectrum
+            return loss, None, per_spectrum, repel
 
-        aux = []
+        aux, aux_repel = [], []
         for scores in intermediates:
             direct, swapped = assignments(scores)
+            # `swap` is the final layer's, as above: an intermediate layer
+            # choosing its own assignment would point this term at a
+            # different slot from the one the final loss is training.
             aux.append((torch.where(swap, swapped, direct) / total_len).mean())
-        return loss, torch.stack(aux).mean(), per_spectrum
+            aux_repel.append(repulsion(direct, swapped, swap).penalty)
+        # Mixed as the main objective is, so one weight governs how much the
+        # shallower layers say about either term. The reported gap stays the
+        # final layer's: that is the slot the decode reads.
+        repel = repel._replace(
+            penalty=(1 - self.inter_ctc_weight) * repel.penalty
+            + self.inter_ctc_weight * torch.stack(aux_repel).mean()
+        )
+        return loss, torch.stack(aux).mean(), per_spectrum, repel
 
     def validation_step(
         self,
@@ -1239,7 +1352,7 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the validation step.
         """
-        loss, total, aux, per_spectrum = self._ctc_losses(batch)
+        loss, total, aux, per_spectrum, repel = self._ctc_losses(batch)
         log_kwargs = dict(
             add_dataloader_idx=False,
             on_step=False,
@@ -1259,7 +1372,9 @@ class Spec2Pep(pl.LightningModule):
             self.log(f"valid_CTCLoss/{stem}", loss.detach(), **log_kwargs)
             self._log_chimeric_split("valid", per_spectrum, batch, f"/{stem}")
         if is_main:
-            self._log_ctc_losses("valid", loss, total, aux, **log_kwargs)
+            self._log_ctc_losses(
+                "valid", loss, total, aux, repel, **log_kwargs
+            )
             self._log_chimeric_split("valid", per_spectrum, batch)
 
         if not self.calculate_precision or not is_main:

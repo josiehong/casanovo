@@ -711,9 +711,11 @@ class Spec2Pep(pl.LightningModule):
             ``loss``. In chain mode only the two-peptide spectra have a
             loss, so it is shorter than the batch and carries the second
             pass's loss alone.
-        extra : Optional[Dict[str, torch.Tensor]]
-            Mode-specific diagnostics to log, or ``None`` when the mode
-            has none.
+        extra : Optional[Dict[str, Tuple[Optional[torch.Tensor], int]]]
+            Mode-specific diagnostics to log, each with the number of
+            items it averages over, or ``None`` when the mode has none. A
+            diagnostic whose value is ``None`` is one this batch held
+            nothing to measure.
         """
         if self.chain:
             # The chain runs two decoders and needs the encoder output
@@ -777,7 +779,7 @@ class Spec2Pep(pl.LightningModule):
     def _log_extra(
         self,
         prefix: str,
-        extra: Optional[Dict[str, torch.Tensor]],
+        extra: Optional[Dict[str, Tuple[Optional[torch.Tensor], int]]],
         **log_kwargs,
     ) -> None:
         """
@@ -790,11 +792,34 @@ class Spec2Pep(pl.LightningModule):
         first; `pass1_single` is what says whether they cost anything,
         and only a validation file holding single-peptide spectra
         populates it, the finetune's own data having none.
+
+        Each diagnostic arrives with the number of items it averages
+        over. That count is the logged ``batch_size``, so the epoch mean
+        weights each batch by its share, and a value of ``None`` -- a
+        batch that held none of what the diagnostic measures -- is not
+        logged at all. Logging it as zero would be the worse failure:
+        these quantities decide whether the finetune cost anything, and
+        a zero folded into the average makes an unmeasured class look
+        like a perfect one.
+
+        Parameters
+        ----------
+        prefix : str
+            Logging key to describe the current stage.
+        extra : Optional[Dict[str, Tuple[Optional[torch.Tensor], int]]]
+            Each diagnostic's value and the number of items it covers, or
+            ``None`` when the mode has no diagnostics.
+        **log_kwargs
+            Keyword arguments passed on to ``self.log``, less
+            ``batch_size``, which each diagnostic brings its own.
         """
         if not extra:
             return
-        for name, value in extra.items():
-            self.log(f"{prefix}_{name}", value, **log_kwargs)
+        log_kwargs.pop("batch_size", None)
+        for name, (value, count) in extra.items():
+            if value is None or count <= 0:
+                continue
+            self.log(f"{prefix}_{name}", value, batch_size=count, **log_kwargs)
 
     def training_step(
         self,
@@ -830,16 +855,30 @@ class Spec2Pep(pl.LightningModule):
             sync_dist=True,
             # How many items the loss averages over, so that the epoch
             # mean weights each batch by its share of them. In chain mode
-            # that is the batch's two-peptide spectra, which can be none:
-            # such a batch has no loss and reports a zero, and the clamp
-            # keeps it from dividing by zero rather than making the zero
-            # meaningful.
+            # that is the batch's two-peptide spectra.
             batch_size=max(per_spectrum.shape[0], 1),
         )
-        self._log_ctc_losses("train", loss, total, aux, **log_kwargs)
+        if self._loss_was_measured(per_spectrum):
+            self._log_ctc_losses("train", loss, total, aux, **log_kwargs)
         self._log_chimeric_split("train", per_spectrum, batch)
         self._log_extra("train", extra, **log_kwargs)
         return total
+
+    def _loss_was_measured(self, per_spectrum: torch.Tensor) -> bool:
+        """Whether this batch's loss is a measurement or a placeholder.
+
+        A chain batch holding no two-peptide spectrum has nothing to
+        train on, and its loss is a zero tied to a parameter so the step
+        can backward at all. Logging that zero would fold it into the
+        epoch mean -- and ``valid_CTCLoss`` drives best-checkpoint
+        selection, so the bias would land on which checkpoint is kept,
+        in the favourable direction, varying with however the shuffle
+        happened to distribute the two-peptide spectra across batches.
+
+        Every other mode has a loss for every batch, so this is only
+        ever False for the chain.
+        """
+        return not self.chain or per_spectrum.numel() > 0
 
     def _log_chimeric_split(
         self,
@@ -1657,19 +1696,25 @@ class Spec2Pep(pl.LightningModule):
             per_spectrum = pred.new_zeros(0)
             loss = first_loss.sum() * 0.0
 
-        n_double = double.sum().clamp(min=1)
+        # Each diagnostic with the number of items it averages over, so
+        # that `_log_extra` can weight the epoch mean by it and drop the
+        # ones a batch says nothing about. A class that is absent from a
+        # batch must not be logged as zero: these are the quantities the
+        # finetune is judged on, and a zero folded into the average would
+        # make an unmeasured class look like a perfect one.
+        n_double = int(double.sum())
+        n_single = int(len(double) - n_double)
+        n_all = int(len(double))
         extra = {
             # The two passes separately: `loss` is their mean, so on its
             # own it cannot say which of them moved.
             "CTCLoss_pass1": (
-                first_loss[rows].mean().detach()
-                if rows.numel()
-                else first_loss.new_zeros(())
+                first_loss[rows].mean().detach() if n_double else None,
+                n_double,
             ),
             "CTCLoss_pass2": (
-                second_loss.mean().detach()
-                if rows.numel()
-                else first_loss.new_zeros(())
+                second_loss.mean().detach() if n_double else None,
+                n_double,
             ),
             # The first pass over the whole batch and by label class,
             # whether or not those spectra are in the objective. This is
@@ -1678,26 +1723,37 @@ class Spec2Pep(pl.LightningModule):
             # training data cannot speak for, so a validation file that
             # holds such spectra is where a drift toward always finding
             # two peptides would show up.
-            "CTCLoss_pass1_all": first_loss.mean().detach(),
+            "CTCLoss_pass1_all": (first_loss.mean().detach(), n_all),
             "CTCLoss_pass1_chimeric": (
-                first_loss[double].mean().detach()
-                if bool(double.any())
-                else first_loss.new_zeros(())
+                first_loss[double].mean().detach() if n_double else None,
+                n_double,
             ),
             "CTCLoss_pass1_single": (
-                first_loss[~double].mean().detach()
-                if bool((~double).any())
-                else first_loss.new_zeros(())
+                first_loss[~double].mean().detach() if n_single else None,
+                n_single,
             ),
             # How often the first pass preferred the annotation's second
             # peptide: 0.5 means the written order carries no information,
             # and a drift toward 0 or 1 means the pass has settled on one.
-            "chain_assign_second_first": (take_b.sum() / n_double)
-            .to(loss.dtype)
-            .detach(),
-            "chain_gate": self.decoder.conditioning_gate.detach().reshape(()),
-            # How much of each batch the objective is computed on.
-            "chain_n_double": double.sum().to(loss.dtype).detach(),
+            "chain_assign_second_first": (
+                (
+                    (take_b.sum() / max(n_double, 1)).to(loss.dtype).detach()
+                    if n_double
+                    else None
+                ),
+                n_double,
+            ),
+            "chain_gate": (
+                self.decoder.conditioning_gate.detach().reshape(()),
+                n_all,
+            ),
+            # How much of each batch the objective is computed on. Logged
+            # for every batch, zero included: a run whose validation file
+            # lost its two-peptide spectra has to be visible, not silent.
+            "chain_n_double": (
+                double.sum().to(loss.dtype).detach(),
+                n_all,
+            ),
         }
 
         if not second_intermediates:
@@ -1756,12 +1812,10 @@ class Spec2Pep(pl.LightningModule):
             sync_dist=True,
             # How many items the loss averages over, so that the epoch
             # mean weights each batch by its share of them. In chain mode
-            # that is the batch's two-peptide spectra, which can be none:
-            # such a batch has no loss and reports a zero, and the clamp
-            # keeps it from dividing by zero rather than making the zero
-            # meaningful.
+            # that is the batch's two-peptide spectra.
             batch_size=max(per_spectrum.shape[0], 1),
         )
+        measured = self._loss_was_measured(per_spectrum)
 
         # Every file is logged under its own name. Main files
         # (0..n_main_loaders-1) also go into the aggregate `valid_CTCLoss`
@@ -1771,10 +1825,12 @@ class Spec2Pep(pl.LightningModule):
         is_main = dataloader_idx < n_main
         if self.val_stems and dataloader_idx < len(self.val_stems):
             stem = self.val_stems[dataloader_idx]
-            self.log(f"valid_CTCLoss/{stem}", loss.detach(), **log_kwargs)
+            if measured:
+                self.log(f"valid_CTCLoss/{stem}", loss.detach(), **log_kwargs)
             self._log_chimeric_split("valid", per_spectrum, batch, f"/{stem}")
         if is_main:
-            self._log_ctc_losses("valid", loss, total, aux, **log_kwargs)
+            if measured:
+                self._log_ctc_losses("valid", loss, total, aux, **log_kwargs)
             self._log_chimeric_split("valid", per_spectrum, batch)
             self._log_extra("valid", extra, **log_kwargs)
 

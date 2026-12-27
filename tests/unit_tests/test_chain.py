@@ -97,6 +97,18 @@ def _annotated_batch(model, peptides):
     return batch
 
 
+def _value(extra, name):
+    """A diagnostic's value, asserting the batch had something to measure.
+
+    ``extra`` carries ``(value, count)`` per key so that `_log_extra` can
+    weight the epoch mean and withhold what a batch says nothing about.
+    """
+    value, count = extra[name]
+    assert value is not None, f"{name} was not measured"
+    assert count > 0, f"{name} has a value but covers nothing"
+    return float(value)
+
+
 def test_chimera_and_chain_are_exclusive():
     """The two two-peptide modes cannot both be on."""
     with pytest.raises(ValueError, match="at most one"):
@@ -298,16 +310,18 @@ def test_single_label_contributes_nothing_to_the_objective():
     assert len(calls) == 1, "a single-peptide batch needs one pass"
     assert calls[0] is None, "the only pass must be unconditioned"
     assert per_spectrum.numel() == 0
-    assert float(extra["chain_n_double"]) == 0.0
+    assert _value(extra, "chain_n_double") == 0.0
     # A zero that still carries a graph, so the training step is a no-op
     # rather than an error about a loss with no gradient.
     assert float(loss) == 0.0
     assert loss.requires_grad
     # The first pass is still measured, which is the whole point of
     # keeping single-peptide spectra in a validation file.
-    assert float(extra["CTCLoss_pass1_all"]) > 0.0
-    assert float(extra["CTCLoss_pass1_single"]) > 0.0
-    assert float(extra["CTCLoss_pass1_chimeric"]) == 0.0
+    assert _value(extra, "CTCLoss_pass1_all") > 0.0
+    assert _value(extra, "CTCLoss_pass1_single") > 0.0
+    # And the absent class is withheld rather than reported as zero.
+    assert extra["CTCLoss_pass1_chimeric"] == (None, 0)
+    assert extra["CTCLoss_pass2"] == (None, 0)
 
 
 def test_a_single_label_batch_moves_nothing():
@@ -336,17 +350,22 @@ def test_the_objective_is_both_passes_over_two_peptide_spectra():
     )
     loss, _, per_spectrum, extra = model._chain_losses(batch)
 
-    assert float(extra["chain_n_double"]) == 1.0
+    assert _value(extra, "chain_n_double") == 1.0
     assert per_spectrum.shape == (1,)
     assert torch.allclose(loss, per_spectrum.mean())
     # The two passes average to the objective, over the chimeric spectra.
     assert torch.allclose(
         loss,
-        (extra["CTCLoss_pass1"] + extra["CTCLoss_pass2"]) / 2,
+        (extra["CTCLoss_pass1"][0] + extra["CTCLoss_pass2"][0]) / 2,
     )
     # And pass 1 is reported for both label classes besides.
-    assert float(extra["CTCLoss_pass1_single"]) > 0.0
-    assert float(extra["CTCLoss_pass1_chimeric"]) > 0.0
+    assert _value(extra, "CTCLoss_pass1_single") > 0.0
+    assert _value(extra, "CTCLoss_pass1_chimeric") > 0.0
+    # Each carries the count it averages over, so the epoch mean weights
+    # the batches rather than treating one spectrum like thirty.
+    assert extra["CTCLoss_pass1_single"][1] == 1
+    assert extra["CTCLoss_pass1_chimeric"][1] == 1
+    assert extra["CTCLoss_pass1_all"][1] == 2
 
 
 def test_the_first_pass_loss_is_in_the_objective():
@@ -382,6 +401,65 @@ def test_the_first_pass_loss_is_in_the_objective():
     )
 
 
+def test_an_absent_class_is_withheld_rather_than_logged_as_zero():
+    """The failure this guards against is silent and favourable.
+
+    ``pass1_single`` is the number that decides whether the finetune cost
+    the pretrained model anything. A batch holding no single-peptide
+    spectrum has nothing to say about it, and logging a zero would fold
+    into the epoch mean and make an unmeasured class look like a perfect
+    one -- pulling the very metric the safety argument rests on toward
+    "no loss at all", in the favourable direction, with no error anywhere.
+    """
+    model = _model()
+    batch = _annotated_batch(model, [("PEPTIDEK", "LESLIEK")])
+    _, _, _, extra = model._chain_losses(batch)
+
+    # No single-peptide spectrum here, so that key is withheld.
+    assert extra["CTCLoss_pass1_single"] == (None, 0)
+
+    logged = {}
+    model.log = lambda name, value, **kwargs: logged.__setitem__(
+        name, (float(value), kwargs.get("batch_size"))
+    )
+    model._log_extra("valid", extra, batch_size=99)
+
+    assert "valid_CTCLoss_pass1_single" not in logged
+    assert "valid_CTCLoss_pass1_chimeric" in logged
+    # And each key is weighted by what it covers, not by the batch: the
+    # caller's batch_size is deliberately discarded.
+    assert logged["valid_CTCLoss_pass1_chimeric"][1] == 1
+    assert logged["valid_CTCLoss_pass1_all"][1] == 1
+    assert all(size != 99 for _, size in logged.values())
+
+
+def test_a_batch_with_nothing_to_measure_logs_no_loss():
+    """And the placeholder zero never reaches ``valid_CTCLoss``.
+
+    That key drives best-checkpoint selection. A chain batch holding no
+    two-peptide spectrum has a zero loss only so the step can backward;
+    logging it would fold a zero into the epoch mean and bias which
+    checkpoint is kept -- in the favourable direction, and by an amount
+    that depends on how the shuffle happened to distribute the
+    two-peptide spectra across batches.
+    """
+    model = _model()
+    logged = []
+    model.log = lambda name, *a, **k: logged.append(name)
+
+    empty = _annotated_batch(model, [("PEPTIDEK", ""), ("LESLIEK", "")])
+    model.validation_step(empty, 0)
+    assert "valid_CTCLoss" not in logged
+    # The first pass is still measured on those spectra, which is the
+    # point of keeping them in the validation file at all.
+    assert "valid_CTCLoss_pass1_single" in logged
+
+    logged.clear()
+    mixed = _annotated_batch(model, [("PEPTIDEK", "LESLIEK"), ("EDITHR", "")])
+    model.validation_step(mixed, 0)
+    assert "valid_CTCLoss" in logged
+
+
 def test_assignment_follows_the_first_pass():
     """The first pass picks which annotated peptide it accounts for.
 
@@ -408,7 +486,7 @@ def test_assignment_follows_the_first_pass():
 
     model._decode_pass = fixed
     _, _, _, extra = model._chain_losses(batch)
-    assert float(extra["chain_assign_second_first"]) == 1.0
+    assert _value(extra, "chain_assign_second_first") == 1.0
 
 
 def test_the_second_pass_is_conditioned_on_the_assigned_peptide():

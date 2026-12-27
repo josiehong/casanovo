@@ -780,8 +780,11 @@ def test_verify_tokenizer(
 
 def test_initialize_tokenizer():
     mock_config = unittest.mock.MagicMock()
-    # A MagicMock attribute is truthy, which would pick the chimera tokenizer
+    # A MagicMock attribute is truthy, which would pick the chimera
+    # tokenizer. Both two-peptide modes read the chimeric annotations, so
+    # both have to be off.
     mock_config.chimera = False
+    mock_config.chain = False
     mock_config.massivekb_tokenizer = True
     mock_config.residues = {"foo": 100}
     mock_config.replace_isoleucine_with_leucine = True

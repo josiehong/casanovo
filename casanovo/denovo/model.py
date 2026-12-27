@@ -186,6 +186,12 @@ class Spec2Pep(pl.LightningModule):
         peptides of a spectrum match exceeds this, the lower-scoring one
         is dropped as a variant of the other (`_select_chimera`). `None`
         keeps both whatever their overlap.
+    chain : bool
+        Sequence two co-fragmented peptides per spectrum by running the
+        decoder twice, the second pass conditioned on the first pass's
+        peptide, instead of in two parallel slots of one pass. Mutually
+        exclusive with ``chimera``. The frames are not split, so
+        ``decoder_frames`` need only cover one peptide.
     **kwargs : Dict
         Additional keyword arguments for the auxiliary AdamW group. Only
         valid Adam parameters are retained; any other values are ignored.
@@ -221,6 +227,7 @@ class Spec2Pep(pl.LightningModule):
         tokenizer: PeptideTokenizer | None = None,
         chimera: bool = False,
         chimera_max_peak_iou: Optional[float] = None,
+        chain: bool = False,
         **kwargs: Dict,
     ):
         super().__init__()
@@ -338,6 +345,26 @@ class Spec2Pep(pl.LightningModule):
         self.chimera = chimera
         self.chimera_max_peak_iou = chimera_max_peak_iou
         self.chimera_split = 1 + decoder_frames // 2
+
+        # Conditional chain sequencing: one peptide per decoder pass, the
+        # second conditioned on the first through the frames' own token
+        # inputs, rather than two peptides in parallel slots of one pass.
+        # The frames are not split, so a peptide gets all of them in either
+        # pass, and `decoder_frames` need only cover one peptide.
+        #
+        # The two modes are alternatives, not layers: `chimera` splits the
+        # frames and scores both slot assignments, `chain` runs the decoder
+        # twice. They share the two-peptide data path -- the tokenizer that
+        # splits "PEP1:PEP2" and the `seq_2` target -- and nothing else.
+        self.chain = chain
+        if chimera and chain:
+            raise ValueError(
+                "chimera and chain are alternative ways to sequence two "
+                "peptides from one spectrum; enable at most one"
+            )
+        # Conditioning a pass on a peptide longer than the frames would
+        # silently drop its tail, so say so once if the data holds any.
+        self._chain_truncation_warned = False
 
         # Logging.
         self.calculate_precision = calculate_precision
@@ -497,46 +524,102 @@ class Spec2Pep(pl.LightningModule):
         """
         mzs, ints, precursors, seqs = self._process_batch(batch)
         memories, mem_masks = self.encoder(mzs, ints)
+        scores, intermediates = self._decode_pass(
+            memories,
+            mem_masks,
+            precursors,
+            return_intermediates=return_intermediates,
+        )
+        if return_intermediates:
+            return scores, seqs, intermediates
+        return scores, seqs
 
+    def _decode_pass(
+        self,
+        memories: torch.Tensor,
+        mem_masks: torch.Tensor,
+        precursors: torch.Tensor,
+        cond_tokens: Optional[torch.Tensor] = None,
+        return_intermediates: bool = False,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """
+        Score one pass of decoder frames against an encoded spectrum.
+
+        Split out of ``_forward_step`` so that a chain pass can reuse the
+        spectrum embeddings the first pass was decoded from: the encoder
+        runs once per batch however many peptides come out of it.
+
+        Parameters
+        ----------
+        memories : torch.Tensor of shape (n_spectra, n_peaks + 1, d_model)
+            The encoded spectra.
+        mem_masks : torch.Tensor of shape (n_spectra, n_peaks + 1)
+            Which memory positions are padding.
+        precursors : torch.Tensor of shape (n_spectra, 3)
+            The precursor neutral mass, charge, and m/z.
+        cond_tokens : Optional[torch.Tensor] of shape
+                (n_spectra, decoder_frames)
+            A conditioning peptide per spectrum, padded with token 0, fed
+            through the frames' own token inputs and scaled by the
+            decoder's ``conditioning_gate``. ``None`` decodes
+            unconditionally, which is what every non-chain caller wants
+            and what the first chain pass does.
+        return_intermediates : bool
+            Also return the intermediate CTC layers' scores.
+
+        Returns
+        -------
+        Tuple[torch.Tensor, List[torch.Tensor]]
+            The final layer's frame-level scores, and the intermediate
+            layers' scores (empty unless asked for and configured).
+        """
         # Decode a fixed number of frames; the CTC loss aligns them to the
         # (shorter) ground truth peptide. The decoder prepends the precursor
         # token, so it runs one position wider than this, as the
         # non-chimeric arm's does.
         #
-        # Every frame is fed token id 0, whose embedding row `padding_idx`
-        # holds frozen at zero, so no frame carries token information and
-        # position alone distinguishes them. `embed` is told explicitly
-        # that none of this is padding; it cannot be inferred, since a
-        # database search pads with token 0 too.
-        zero_tokens = torch.zeros(
-            (mzs.shape[0], self.decoder_frames),
-            dtype=torch.long,
-            device=self.device,
-        )
+        # Unconditioned, every frame is fed token id 0, whose embedding row
+        # `padding_idx` holds frozen at zero, so no frame carries token
+        # information and position alone distinguishes them. `embed` is
+        # told explicitly that none of this is padding; it cannot be
+        # inferred, since a database search pads with token 0 too.
+        if cond_tokens is None:
+            tokens = torch.zeros(
+                (memories.shape[0], self.decoder_frames),
+                dtype=torch.long,
+                device=self.device,
+            )
+        else:
+            tokens = cond_tokens
+        # Gating is harmless on an unconditioned pass, whose embeddings are
+        # already zero, and asking for it either way keeps the two chain
+        # passes identical in everything but their tokens.
+        gate_tokens = self.chain
         if self.inter_ctc_layers or return_intermediates:
             scores, intermediates = self.decoder.forward_with_intermediates(
-                tokens=zero_tokens,
+                tokens=tokens,
                 memory=memories,
                 memory_key_padding_mask=mem_masks,
                 precursors=precursors,
+                gate_tokens=gate_tokens,
             )
         else:
             scores = self.decoder(
-                tokens=zero_tokens,
+                tokens=tokens,
                 memory=memories,
                 memory_key_padding_mask=mem_masks,
                 precursors=precursors,
+                gate_tokens=gate_tokens,
             )
             intermediates = []
+        return scores, intermediates
 
-        if return_intermediates:
-            return scores, seqs, intermediates
-        return scores, seqs
-
-    def _ctc_losses(
-        self, batch: Dict[str, torch.Tensor]
-    ) -> Tuple[
-        torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor
+    def _ctc_losses(self, batch: Dict[str, torch.Tensor]) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        torch.Tensor,
+        Optional[Dict[str, torch.Tensor]],
     ]:
         """
         Compute the CTC losses for a batch.
@@ -563,25 +646,35 @@ class Spec2Pep(pl.LightningModule):
             intermediate layers.
         per_spectrum : torch.Tensor of shape (n_spectra,)
             The final layer's loss of each spectrum, which averages to
-            ``loss``.
+            ``loss``. In chain mode it is a spectrum's loss per annotated
+            peptide, whose *weighted* mean is ``loss``.
+        extra : Optional[Dict[str, torch.Tensor]]
+            Mode-specific diagnostics to log, or ``None`` when the mode
+            has none.
         """
-        pred, truth, intermediates = self._forward_step(
-            batch, return_intermediates=True
-        )
-        if self.chimera:
-            loss, aux, per_spectrum = self._chimera_loss(
-                pred, intermediates, batch
-            )
+        if self.chain:
+            # The chain runs the decoder twice and needs the encoder
+            # output between the passes, so it does its own forward step.
+            loss, aux, per_spectrum, extra = self._chain_losses(batch)
         else:
-            loss, aux, per_spectrum = self._single_loss(
-                pred, intermediates, truth
+            extra = None
+            pred, truth, intermediates = self._forward_step(
+                batch, return_intermediates=True
             )
+            if self.chimera:
+                loss, aux, per_spectrum = self._chimera_loss(
+                    pred, intermediates, batch
+                )
+            else:
+                loss, aux, per_spectrum = self._single_loss(
+                    pred, intermediates, truth
+                )
         if aux is None:
-            return loss, loss, None, per_spectrum
+            return loss, loss, None, per_spectrum, extra
         total = (1 - self.inter_ctc_weight) * loss + (
             self.inter_ctc_weight * aux
         )
-        return loss, total, aux, per_spectrum
+        return loss, total, aux, per_spectrum, extra
 
     def _log_ctc_losses(
         self,
@@ -618,6 +711,26 @@ class Spec2Pep(pl.LightningModule):
             )
             self.log(f"{prefix}_CTCLoss_total", total.detach(), **log_kwargs)
 
+    def _log_extra(
+        self,
+        prefix: str,
+        extra: Optional[Dict[str, torch.Tensor]],
+        **log_kwargs,
+    ) -> None:
+        """
+        Log a mode's own diagnostics under ``prefix``.
+
+        Chain mode logs the two passes separately, because the combined
+        objective cannot say which of them moved: `pass1` is the quantity
+        to watch against the checkpoint this model started from, since the
+        passes share every parameter and the second one's gradients reach
+        the first.
+        """
+        if not extra:
+            return
+        for name, value in extra.items():
+            self.log(f"{prefix}_{name}", value, **log_kwargs)
+
     def training_step(
         self,
         batch: Dict[str, torch.Tensor],
@@ -640,7 +753,7 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the training step.
         """
-        loss, total, aux, per_spectrum = self._ctc_losses(batch)
+        loss, total, aux, per_spectrum, extra = self._ctc_losses(batch)
         # add_dataloader_idx=False: with several validation files (upstream
         # v5.2's per-file validation) Lightning would otherwise append
         # "/dataloader_idx_N" to every key, and the checkpoint monitor would
@@ -654,6 +767,7 @@ class Spec2Pep(pl.LightningModule):
         )
         self._log_ctc_losses("train", loss, total, aux, **log_kwargs)
         self._log_chimeric_split("train", per_spectrum, batch)
+        self._log_extra("train", extra, **log_kwargs)
         return total
 
     def _log_chimeric_split(
@@ -686,7 +800,7 @@ class Spec2Pep(pl.LightningModule):
         suffix : str
             Appended to every logged key.
         """
-        if not self.chimera or "seq_2" not in batch:
+        if not (self.chimera or self.chain) or "seq_2" not in batch:
             return
         chimeric = (batch["seq_2"].to(per_spectrum.device) != 0).any(dim=1)
         for name, mask in (("chimeric", chimeric), ("single", ~chimeric)):
@@ -1209,6 +1323,274 @@ class Spec2Pep(pl.LightningModule):
             aux.append((torch.where(swap, swapped, direct) / total_len).mean())
         return loss, torch.stack(aux).mean(), per_spectrum
 
+    @staticmethod
+    def _pad_to_common_width(
+        truth_a: torch.Tensor, truth_b: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Pad two target tensors with token 0 to a common width.
+
+        The two annotated peptides are tokenized separately, so they
+        arrive padded to their own lengths. Choosing between them with
+        ``torch.where`` needs them the same shape.
+        """
+        width = max(truth_a.shape[1], truth_b.shape[1])
+
+        def pad(truth: torch.Tensor) -> torch.Tensor:
+            if truth.shape[1] == width:
+                return truth
+            padded = torch.zeros(
+                (truth.shape[0], width),
+                dtype=truth.dtype,
+                device=truth.device,
+            )
+            padded[:, : truth.shape[1]] = truth
+            return padded
+
+        return pad(truth_a), pad(truth_b)
+
+    def _conditioning_tokens(self, targets: torch.Tensor) -> torch.Tensor:
+        """
+        Lay a conditioning peptide out over the decoder's token inputs.
+
+        One token per frame, padded with token 0, which is the input an
+        unconditioned pass gets at every frame. The peptide keeps the
+        tokenizer's own order, reversed included, and its stop token,
+        exactly as the targets carry it: the conditioning signal is the
+        target the other pass was trained toward, not a re-rendering of
+        it.
+
+        Parameters
+        ----------
+        targets : torch.Tensor of shape (n_spectra, max_len)
+            The padded token indices of the conditioning peptides.
+
+        Returns
+        -------
+        torch.Tensor of shape (n_spectra, decoder_frames)
+            The conditioning tokens, padded or truncated to the frames.
+        """
+        n_frames = self.decoder_frames
+        keep = min(targets.shape[1], n_frames)
+        tokens = torch.zeros(
+            (targets.shape[0], n_frames),
+            dtype=torch.long,
+            device=targets.device,
+        )
+        tokens[:, :keep] = targets[:, :keep]
+        if (
+            targets.shape[1] > n_frames
+            and not self._chain_truncation_warned
+            and bool((targets[:, n_frames:] != 0).any())
+        ):
+            self._chain_truncation_warned = True
+            logger.warning(
+                "A conditioning peptide is longer than the %d decoder "
+                "frames and was truncated; the second pass sees only its "
+                "first %d tokens.",
+                n_frames,
+                n_frames,
+            )
+        return tokens
+
+    def _decoded_conditioning(
+        self,
+        sequences: List[List[int]],
+        stops: List[Optional[float]],
+    ) -> torch.Tensor:
+        """
+        Lay decoded peptides out as conditioning tokens for a chain pass.
+
+        The stop token is appended where the decode emitted one, so that
+        inference conditions on the same shape of target training
+        conditioned on: the training targets carry a stop
+        (``add_stop``), and a peptide the decoder ran out of frames for
+        has none.
+
+        Parameters
+        ----------
+        sequences : List[List[int]]
+            The first pass's decoded tokens, one list per spectrum.
+        stops : List[Optional[float]]
+            The stop's confidence where one was emitted. Only whether it
+            exists matters here, not its value.
+
+        Returns
+        -------
+        torch.Tensor of shape (n_spectra, decoder_frames)
+            The conditioning tokens.
+        """
+        targets = [
+            list(tokens) + ([self.stop_token] if stop is not None else [])
+            for tokens, stop in zip(sequences, stops)
+        ]
+        width = max(max((len(t) for t in targets), default=0), 1)
+        truth = torch.zeros(
+            (len(targets), width), dtype=torch.long, device=self.device
+        )
+        for i, target in enumerate(targets):
+            if target:
+                truth[i, : len(target)] = torch.tensor(
+                    target, dtype=torch.long, device=self.device
+                )
+        return self._conditioning_tokens(truth)
+
+    def _chain_losses(self, batch: Dict[str, torch.Tensor]) -> Tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+        torch.Tensor,
+        Dict[str, torch.Tensor],
+    ]:
+        """
+        The CTC losses of two peptides decoded in two conditioned passes.
+
+        The first pass decodes unconditionally. The second is conditioned
+        on the first pass's target, through the frames' own token inputs,
+        and is run only for the spectra whose annotation names two
+        peptides: a single-peptide annotation gives it nothing to be
+        conditioned on and no target to reach, and training it toward
+        silence would suppress the second peptides this model exists to
+        find.
+
+        Which annotated peptide is "first" is decided by the first pass
+        itself: the one it explains better under null conditioning, by
+        length-normalized CTC loss. The assignment is therefore
+        permutation-invariant like the parallel model's, costs two CTC
+        calls on logits that already exist, and needs no decode in the
+        training loop -- a rule that decoded the first pass and matched
+        strings would have no answer when neither annotated peptide is
+        what came out.
+
+        Teacher forcing: the second pass is conditioned on the annotated
+        first peptide, not on what the first pass actually predicted, so
+        training never conditions on an error. Inference does, which is
+        what the oracle-against-predicted conditioning comparison
+        measures.
+
+        Each annotated peptide carries equal weight after length
+        normalization, so the objective is the summed per-peptide loss
+        over ``N_single + 2 * N_double`` peptides rather than a mean over
+        spectra. Weighting by spectrum would make a two-peptide spectrum's
+        peptides count half as much as a one-peptide spectrum's.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            The batch, holding both targets under ``seq`` and ``seq_2``.
+
+        Returns
+        -------
+        Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor,
+              Dict[str, torch.Tensor]]
+            The final layers' combined loss, the mean loss over the
+            intermediate CTC layers or None when there are none, the
+            per-peptide loss of each spectrum, and the diagnostics the
+            training and validation steps log.
+        """
+        mzs, ints, precursors, _ = self._process_batch(batch)
+        # Encoded once: both passes read the same spectrum embeddings.
+        memories, mem_masks = self.encoder(mzs, ints)
+        pred, intermediates = self._decode_pass(
+            memories, mem_masks, precursors, return_intermediates=True
+        )
+
+        truth_a, truth_b = self._pad_to_common_width(
+            batch["seq"], batch["seq_2"].to(self.device)
+        )
+        len_a = (truth_a != 0).sum(dim=1)
+        len_b = (truth_b != 0).sum(dim=1)
+        for truth, lengths in ((truth_a, len_a), (truth_b, len_b)):
+            self._warn_if_infeasible(truth, lengths, pred.shape[1])
+        double = len_b > 0
+
+        def normalized(
+            scores: torch.Tensor,
+            truth: torch.Tensor,
+            lengths: torch.Tensor,
+        ) -> torch.Tensor:
+            """Per-spectrum CTC loss per target token."""
+            return self._ctc_per_spectrum(
+                scores, truth, lengths
+            ) / lengths.clamp(min=1)
+
+        # Scored against both annotated peptides, but only the double
+        # labels get to choose: with one peptide named, `seq_2` is all
+        # padding and its "loss" is the cost of emitting blanks, which
+        # says nothing about an assignment.
+        first_a = normalized(pred, truth_a, len_a)
+        first_b = normalized(pred, truth_b, len_b)
+        take_b = double & (first_b < first_a)
+
+        choose = take_b[:, None]
+        first = torch.where(choose, truth_b, truth_a)
+        second = torch.where(choose, truth_a, truth_b)
+        len_second = torch.where(take_b, len_a, len_b)
+        first_loss = torch.where(take_b, first_b, first_a)
+
+        # One row per spectrum throughout, so the per-spectrum vector and
+        # the mask line up with the batch whatever the second pass skips.
+        rows = double.nonzero(as_tuple=True)[0]
+        second_loss = torch.zeros_like(first_loss)
+        second_intermediates: List[torch.Tensor] = []
+        if rows.numel():
+            pred_2, second_intermediates = self._decode_pass(
+                memories[rows],
+                mem_masks[rows],
+                precursors[rows],
+                cond_tokens=self._conditioning_tokens(first[rows]),
+                return_intermediates=True,
+            )
+            second_loss[rows] = normalized(
+                pred_2, second[rows], len_second[rows]
+            )
+
+        # 1 for a single-peptide spectrum, 2 for a two-peptide one: the
+        # peptides the spectrum contributes to the objective.
+        weight = torch.ones_like(first_loss) + double.to(first_loss.dtype)
+        n_peptides = weight.sum().clamp(min=1)
+        per_peptide = first_loss + second_loss
+        loss = per_peptide.sum() / n_peptides
+        # What `_log_chimeric_split` averages: a spectrum's loss per
+        # annotated peptide, comparable between the two groups.
+        per_spectrum = per_peptide / weight
+
+        n_double = double.sum().clamp(min=1)
+        extra = {
+            "CTCLoss_pass1": first_loss.mean().detach(),
+            "CTCLoss_pass2": (second_loss.sum() / n_double).detach(),
+            # How often the first pass preferred the annotation's second
+            # peptide: 0.5 means the written order carries no information,
+            # and a drift toward 0 or 1 means the pass has settled on one.
+            "chain_assign_second_first": (take_b.sum() / n_double)
+            .to(loss.dtype)
+            .detach(),
+            "chain_gate": self.decoder.conditioning_gate.detach().reshape(()),
+        }
+
+        if not intermediates:
+            return loss, None, per_spectrum, extra
+
+        # The same objective on each scored layer, under the final layer's
+        # assignment: letting a layer pick its own would point the
+        # auxiliary losses at a different peptide from the one the final
+        # loss is training toward.
+        aux = []
+        for depth, scores in enumerate(intermediates):
+            layer_first = torch.where(
+                take_b,
+                normalized(scores, truth_b, len_b),
+                normalized(scores, truth_a, len_a),
+            )
+            layer_second = torch.zeros_like(layer_first)
+            if rows.numel():
+                layer_second[rows] = normalized(
+                    second_intermediates[depth],
+                    second[rows],
+                    len_second[rows],
+                )
+            aux.append((layer_first + layer_second).sum() / n_peptides)
+        return loss, torch.stack(aux).mean(), per_spectrum, extra
+
     def validation_step(
         self,
         batch: Dict[str, torch.Tensor],
@@ -1239,7 +1621,7 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the validation step.
         """
-        loss, total, aux, per_spectrum = self._ctc_losses(batch)
+        loss, total, aux, per_spectrum, extra = self._ctc_losses(batch)
         log_kwargs = dict(
             add_dataloader_idx=False,
             on_step=False,
@@ -1261,6 +1643,7 @@ class Spec2Pep(pl.LightningModule):
         if is_main:
             self._log_ctc_losses("valid", loss, total, aux, **log_kwargs)
             self._log_chimeric_split("valid", per_spectrum, batch)
+            self._log_extra("valid", extra, **log_kwargs)
 
         if not self.calculate_precision or not is_main:
             return total
@@ -1270,15 +1653,25 @@ class Spec2Pep(pl.LightningModule):
         # FIXME: Remove work around when depthcharge reverse detokenization
         # bug is fixed.
         # peptides_true = self.tokenizer.detokenize(batch["seq"])
-        logits, _ = self.forward(batch)
         # A chimeric spectrum contributes two pairs, so weight the logged
         # metrics by the number of spectra rather than the number of pairs.
         batch_size = batch["seq"].shape[0]
-        if self.chimera:
+        if self.chain:
+            # Conditioned on the first pass's own greedy peptide, not on
+            # the annotation: this metric is read as an estimate of what
+            # the decode will do, and the decode has no annotation. Greedy
+            # throughout, as the other modes' validation metrics are --
+            # precise mass control belongs to `predict_step`.
+            peptides_true, peptides_pred = self._two_peptide_eval_pairs(
+                batch, self._chain_eval_logits(batch)
+            )
+        elif self.chimera:
+            logits, _ = self.forward(batch)
             peptides_true, peptides_pred = self._chimera_eval_pairs(
                 batch, logits
             )
         else:
+            logits, _ = self.forward(batch)
             peptides_true = self._detokenize_targets(batch["seq"])
             peptides_pred = self._detokenize_decoded(logits)
         aa_precision, _, pep_precision = evaluate.aa_match_metrics(
@@ -1583,14 +1976,72 @@ class Spec2Pep(pl.LightningModule):
         Tuple[List[str], List[str]]
             The true and predicted peptides, aligned pairwise.
         """
+        return self._two_peptide_eval_pairs(
+            batch,
+            [
+                logits[:, : self.chimera_split],
+                logits[:, self.chimera_split :],
+            ],
+        )
+
+    def _chain_eval_logits(
+        self, batch: Dict[str, torch.Tensor]
+    ) -> List[torch.Tensor]:
+        """
+        Both chain passes' frame scores, the second conditioned on the
+        first pass's own greedy peptide.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            A batch from the SpectrumDataset.
+
+        Returns
+        -------
+        List[torch.Tensor]
+            The first and second passes' frame-level scores.
+        """
+        mzs, ints, precursors, _ = self._process_batch(batch)
+        memories, mem_masks = self.encoder(mzs, ints)
+        logits, _ = self._decode_pass(memories, mem_masks, precursors)
+        sequences, _, stops = self._ctc_decode(logits)
+        logits_2, _ = self._decode_pass(
+            memories,
+            mem_masks,
+            precursors,
+            cond_tokens=self._decoded_conditioning(sequences, stops),
+        )
+        return [logits, logits_2]
+
+    def _two_peptide_eval_pairs(
+        self,
+        batch: Dict[str, torch.Tensor],
+        preds: List[torch.Tensor],
+    ) -> Tuple[List[str], List[str]]:
+        """
+        Pair each spectrum's two truths with its two predictions.
+
+        The predictions are two slots of one pass in chimeric mode and two
+        conditioned passes in chain mode; the pairing is the same either
+        way, since neither ties a prediction to a particular peptide.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            The batch, holding both targets under ``seq`` and ``seq_2``.
+        preds : List[torch.Tensor]
+            The two predictions' frame-level scores.
+
+        Returns
+        -------
+        Tuple[List[str], List[str]]
+            The true and predicted peptides, aligned pairwise.
+        """
         truths = [
             self._detokenize_targets(batch["seq"]),
             self._detokenize_targets(batch["seq_2"]),
         ]
-        preds = [
-            self._detokenize_decoded(logits[:, : self.chimera_split]),
-            self._detokenize_decoded(logits[:, self.chimera_split :]),
-        ]
+        preds = [self._detokenize_decoded(logits) for logits in preds]
 
         peptides_true, peptides_pred = [], []
         for i in range(len(truths[0])):
@@ -2295,10 +2746,37 @@ class Spec2Pep(pl.LightningModule):
         predictions : List[psm.PepSpecMatch]
             Predicted PSMs for the given batch of spectra.
         """
-        logits, _ = self._forward_step(batch)
-        mzs, _, precursors, _ = self._process_batch(batch)
+        mzs, ints, precursors, _ = self._process_batch(batch)
+        if self.chain:
+            # Encoded here rather than in `_forward_step`, so that the
+            # second pass can be decoded from the same spectrum embeddings:
+            # the encoder runs once however many peptides come out.
+            memories, mem_masks = self.encoder(mzs, ints)
+            logits, _ = self._decode_pass(memories, mem_masks, precursors)
+        else:
+            logits, _ = self._forward_step(batch)
 
-        if self.chimera:
+        if self.chain:
+            # One peptide per pass. The second is conditioned on the first
+            # pass's reported peptide -- what the model actually predicted,
+            # mass correction included, not the annotation training
+            # conditioned on -- so the conditioning at inference is the
+            # chain's own output, as it has to be.
+            first = self._decode_frames(logits, precursors, partner_slot=False)
+            logits_2, _ = self._decode_pass(
+                memories,
+                mem_masks,
+                precursors,
+                cond_tokens=self._decoded_conditioning(
+                    [one.tokens for one in first],
+                    [one.stop for one in first],
+                ),
+            )
+            slots = [
+                first,
+                self._decode_frames(logits_2, precursors, partner_slot=True),
+            ]
+        elif self.chimera:
             # One peptide per slot of frames. Each slot is a self-contained
             # single-peptide problem over its own frames, so the mass
             # constraint applies to it unchanged, and each slot finds its
@@ -2348,6 +2826,7 @@ class Spec2Pep(pl.LightningModule):
         self,
         logits: torch.Tensor,
         precursors: torch.Tensor,
+        partner_slot: Optional[bool] = None,
     ) -> List[Decoded]:
         """
         Decode one peptide per spectrum from a range of frames.
@@ -2364,6 +2843,21 @@ class Spec2Pep(pl.LightningModule):
             single-peptide sequencing, and one slot's frames for chimeric.
         precursors : torch.Tensor of shape (n_spectra, 3)
             The precursor neutral mass, charge, and m/z.
+        partner_slot : Optional[bool]
+            Whether these frames may hold the co-isolated partner rather
+            than the peptide the instrument selected. Two things follow
+            from it. The frames may report nothing, so a mass correction
+            shorter than ``min_peptide_len`` is taken and the peptide
+            dropped with it, where a spectrum's only prediction keeps its
+            greedy peptide instead rather than be left with nothing. And a
+            peptide no precursor window accepted gets a best-effort charge
+            instead of the annotated one, which belongs to whichever
+            precursor was selected and is likely the other peptide's.
+            ``None`` follows ``chimera``, which is right for both of the
+            modes that do not pass it: either chimeric slot may hold the
+            partner, a single-peptide model's frames hold the selected
+            peptide. The chain passes it, its two passes differing in
+            exactly this.
 
         Returns
         -------
@@ -2374,6 +2868,8 @@ class Spec2Pep(pl.LightningModule):
             the peptide matched, which is what ``calc_mz`` has to be
             computed from downstream.
         """
+        if partner_slot is None:
+            partner_slot = self.chimera
         sequences, scores, stops = self._ctc_decode(logits)
         charges = [int(z) for z in precursors[:, 1].tolist()]
         for i, tokens in enumerate(sequences):
@@ -2392,7 +2888,7 @@ class Spec2Pep(pl.LightningModule):
             )
             if (
                 pmc is not None
-                and not self.chimera
+                and not partner_slot
                 and len(pmc.tokens) < self.min_peptide_len
             ):
                 # A correction too short to report would leave the
@@ -2404,7 +2900,7 @@ class Spec2Pep(pl.LightningModule):
                 # PMC only returns mass-matching paths.
                 sequences[i], scores[i] = pmc.tokens, pmc.scores
                 stops[i], charges[i] = pmc.stop, pmc.charge
-            elif self.chimera and tokens:
+            elif partner_slot and tokens:
                 # No window accepted this peptide, so no charge was chosen
                 # for it. Reporting the annotated charge would be wrong
                 # more often than not: it belongs to whichever precursor
@@ -2902,6 +3398,35 @@ class Spec2Pep(pl.LightningModule):
                 ).item()
 
             self.out_writer.psms.append(spec_match)
+
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        """
+        Fill in weights a checkpoint predates.
+
+        ``load_from_checkpoint`` loads strictly, so a checkpoint written
+        before a parameter existed is rejected outright rather than having
+        the parameter default. The conditioning gate is exactly that case:
+        the chain is warm-started from a single-peptide checkpoint trained
+        without one, and a zero gate is what it should arrive with anyway,
+        since that reproduces the predictions the checkpoint was saved
+        for. Inserting it here, before the state dict is loaded, keeps the
+        strict check in place for every other key.
+
+        Parameters
+        ----------
+        checkpoint : Dict[str, Any]
+            The checkpoint being loaded.
+        """
+        state = checkpoint.get("state_dict")
+        if state is None:
+            return
+        gate = "decoder.conditioning_gate"
+        if gate not in state:
+            state[gate] = torch.zeros_like(self.decoder.conditioning_gate)
+            logger.info(
+                "Checkpoint predates the conditioning gate; starting it at "
+                "zero, so the loaded model predicts as it was saved."
+            )
 
     def on_train_start(self):
         """Log optimizer settings."""

@@ -1,0 +1,414 @@
+"""Unit tests for the conditional peptide chain.
+
+Chain mode decodes two co-fragmented peptides by running the decoder
+twice over all of its frames, the second pass conditioned on the first
+pass's peptide through the frames' own token inputs, instead of in two
+parallel slots of one pass (``test_chimera.py``).
+"""
+
+import collections
+
+import numpy as np
+import pytest
+import torch
+
+from casanovo.config import Config
+from casanovo.data import ms_io
+from casanovo.denovo.chimera import ChimeraTokenizer
+from casanovo.denovo.model import Spec2Pep
+from casanovo.denovo.model_runner import ModelRunner
+
+
+def _tokenizer():
+    """A chimera tokenizer over the default residue alphabet."""
+    return ChimeraTokenizer(
+        residues=Config().residues,
+        reverse=True,
+        start_token=None,
+        stop_token="$",
+    )
+
+
+def _model(**kwargs):
+    """A small chain model."""
+    params = dict(
+        dim_model=8,
+        n_head=2,
+        dim_feedforward=8,
+        n_layers=1,
+        decoder_frames=20,
+        tokenizer=_tokenizer(),
+        chimera=False,
+        chain=True,
+    )
+    params.update(kwargs)
+    return Spec2Pep(**params)
+
+
+def _spectrum_batch(n_spectra=2, n_peaks=12):
+    """A minimal batch with real peaks, for a forward pass."""
+    torch.manual_seed(0)
+    return {
+        "mz_array": torch.linspace(100.0, 1000.0, n_peaks).repeat(
+            n_spectra, 1
+        ),
+        "intensity_array": torch.rand(n_spectra, n_peaks),
+        "precursor_mz": torch.full((n_spectra,), 600.0),
+        "precursor_charge": torch.full((n_spectra,), 2.0),
+        "peak_file": ["one.mgf"] * n_spectra,
+        "scan_id": list(range(n_spectra)),
+    }
+
+
+def _annotated_batch(model, peptides):
+    """A batch annotated with one or two peptides per spectrum.
+
+    ``peptides`` is one ``(first, second)`` pair per spectrum; an empty
+    second peptide is a single-peptide annotation.
+    """
+    batch = _spectrum_batch(n_spectra=len(peptides))
+    tokenizer = model.tokenizer
+    first = tokenizer.tokenize([pair[0] for pair in peptides], add_stop=True)
+
+    # As `ChimeraAnnotatedSpectrumDataset` builds it: an unannotated
+    # second peptide is a row of padding, which depthcharge cannot
+    # tokenize, so those rows are left empty.
+    filled = [i for i, pair in enumerate(peptides) if pair[1]]
+    if filled:
+        tokens = tokenizer.tokenize(
+            [peptides[i][1] for i in filled], add_stop=True
+        )
+        second = torch.zeros(
+            (len(peptides), tokens.shape[1]), dtype=tokens.dtype
+        )
+        second[torch.tensor(filled)] = tokens
+    else:
+        second = torch.zeros((len(peptides), 1), dtype=first.dtype)
+
+    batch["seq"] = first
+    batch["seq_2"] = second
+    return batch
+
+
+def test_chimera_and_chain_are_exclusive():
+    """The two two-peptide modes cannot both be on."""
+    with pytest.raises(ValueError, match="at most one"):
+        _model(chimera=True, chain=True)
+
+
+def test_gate_starts_closed_and_both_passes_match_unconditioned():
+    """At initialization a conditioned pass predicts what pass 1 does.
+
+    The whole point of the zero-initialized gate. The decoder's token
+    embedding rows are still at their random initialization -- de novo
+    decoding only ever looks up ``padding_idx``, whose row is held at
+    zero -- so without the gate a conditioning peptide would arrive as
+    noise at every frame and move the first pass through the shared
+    trunk from step one. ``dropout`` is 0, so the equality is exact
+    rather than approximate.
+    """
+    model = _model().eval()
+    assert float(model.decoder.conditioning_gate) == 0.0
+
+    batch = _spectrum_batch()
+    mzs, ints, precursors, _ = model._process_batch(batch)
+    with torch.no_grad():
+        memories, mem_masks = model.encoder(mzs, ints)
+        unconditioned, _ = model._decode_pass(memories, mem_masks, precursors)
+        # A real peptide at every frame, which a trained gate would act on.
+        cond = model.tokenizer.tokenize(["PEPTIDEK"] * 2, add_stop=True)
+        conditioned, _ = model._decode_pass(
+            memories,
+            mem_masks,
+            precursors,
+            cond_tokens=model._conditioning_tokens(cond),
+        )
+    assert torch.equal(conditioned, unconditioned)
+
+
+def test_open_gate_changes_the_conditioned_pass():
+    """With the gate open the conditioning peptide reaches the frames.
+
+    The complement of the test above: a gate that never opened would pass
+    it and mean the conditioning is wired to nothing.
+    """
+    model = _model().eval()
+    with torch.no_grad():
+        model.decoder.conditioning_gate.fill_(1.0)
+
+    batch = _spectrum_batch()
+    mzs, ints, precursors, _ = model._process_batch(batch)
+    with torch.no_grad():
+        memories, mem_masks = model.encoder(mzs, ints)
+        unconditioned, _ = model._decode_pass(memories, mem_masks, precursors)
+        cond = model.tokenizer.tokenize(["PEPTIDEK"] * 2, add_stop=True)
+        conditioned, _ = model._decode_pass(
+            memories,
+            mem_masks,
+            precursors,
+            cond_tokens=model._conditioning_tokens(cond),
+        )
+    assert not torch.allclose(conditioned, unconditioned)
+
+
+def test_gate_receives_gradient():
+    """The gate trains: a two-peptide batch puts gradient on it.
+
+    A gate stuck at zero would make the second pass a copy of the first
+    forever, and nothing else in the model would say so.
+    """
+    model = _model()
+    batch = _annotated_batch(
+        model, [("PEPTIDEK", "LESLIEK"), ("PEPTIDEK", "LESLIEK")]
+    )
+    loss, _, _, _ = model._chain_losses(batch)
+    loss.backward()
+    gradient = model.decoder.conditioning_gate.grad
+    assert gradient is not None
+    assert float(gradient.abs().sum()) > 0.0
+
+
+def test_single_label_runs_one_pass_only():
+    """A single-peptide annotation trains the first pass alone.
+
+    It has nothing to condition the second pass on and no target for it
+    to reach, and training it toward silence would suppress the second
+    peptides this model exists to find. So its second pass is not even
+    run: the gate's gradient has to come from the two-peptide spectra.
+    """
+    model = _model()
+    batch = _annotated_batch(model, [("PEPTIDEK", ""), ("LESLIEK", "")])
+
+    calls = []
+    real = model._decode_pass
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("cond_tokens"))
+        return real(*args, **kwargs)
+
+    model._decode_pass = counted
+    loss, _, per_spectrum, extra = model._chain_losses(batch)
+
+    assert len(calls) == 1, "a single-peptide batch needs one pass"
+    assert calls[0] is None, "the only pass must be unconditioned"
+    assert float(extra["CTCLoss_pass2"]) == 0.0
+    # Weight 1 apiece, so a spectrum's per-peptide loss is the first
+    # pass's and the objective is their plain mean.
+    assert torch.allclose(per_spectrum.mean(), extra["CTCLoss_pass1"])
+    assert torch.allclose(loss, per_spectrum.mean())
+
+
+def test_assignment_follows_the_first_pass():
+    """The first pass picks which annotated peptide it is trained toward.
+
+    Not the order the annotation was written in. The logits here are
+    built to prefer the annotation's *second* peptide, so the assignment
+    has to swap, and the reported first-pass loss has to be the lower of
+    the two.
+    """
+    model = _model().eval()
+    first_pep, second_pep = "PEPTIDEK", "LESLIEK"
+    batch = _annotated_batch(model, [(first_pep, second_pep)])
+
+    # Frames that spell the second peptide outright, so pass 1 explains
+    # it far better than the first.
+    target = model.tokenizer.tokenize([second_pep], add_stop=True)[0]
+    logits = torch.full((1, model.decoder_frames + 1, model.vocab_size), -10.0)
+    logits[:, :, model.blank_token] = 0.0
+    for frame, token in enumerate(target):
+        logits[0, frame, int(token)] = 10.0
+        logits[0, frame, model.blank_token] = -10.0
+
+    def fixed(*args, **kwargs):
+        return logits, []
+
+    model._decode_pass = fixed
+    _, _, _, extra = model._chain_losses(batch)
+    assert float(extra["chain_assign_second_first"]) == 1.0
+
+
+def test_loss_weights_every_annotated_peptide_equally():
+    """The objective divides by peptides, not by spectra.
+
+    One single-peptide and one two-peptide spectrum contribute three
+    peptides, so the loss is their summed per-peptide loss over three.
+    Dividing by spectra would make the two-peptide spectrum's peptides
+    count half as much as the other's.
+    """
+    model = _model()
+    batch = _annotated_batch(
+        model, [("PEPTIDEK", ""), ("PEPTIDEK", "LESLIEK")]
+    )
+    loss, _, per_spectrum, extra = model._chain_losses(batch)
+
+    weights = torch.tensor([1.0, 2.0])
+    assert torch.allclose(loss, (per_spectrum * weights).sum() / 3.0)
+    # pass1 averages over both spectra, pass2 over the double label alone.
+    assert float(extra["CTCLoss_pass2"]) > 0.0
+
+
+def test_predict_step_conditions_on_the_reported_peptide():
+    """Inference conditions the second pass on the first pass's peptide.
+
+    Training conditions on the annotation; the decode has none, so it
+    conditions on what it predicted, mass correction included. The second
+    pass must therefore receive conditioning tokens, and they must be the
+    first pass's decoded tokens.
+    """
+    model = _model().eval()
+    batch = _spectrum_batch(n_spectra=1)
+
+    seen = []
+    real = model._decode_pass
+
+    def counted(*args, **kwargs):
+        seen.append(kwargs.get("cond_tokens"))
+        return real(*args, **kwargs)
+
+    model._decode_pass = counted
+    with torch.no_grad():
+        model.predict_step(batch)
+
+    assert len(seen) == 2, "the chain decodes in two passes"
+    assert seen[0] is None, "the first pass is unconditioned"
+    assert seen[1] is not None, "the second pass must be conditioned"
+    assert seen[1].shape == (1, model.decoder_frames)
+
+
+def test_conditioning_tokens_are_padded_and_truncated():
+    """Conditioning lays one token per frame, padded with token 0."""
+    model = _model(decoder_frames=4)
+    short = torch.tensor([[5, 6, 0, 0, 0]])
+    assert torch.equal(
+        model._conditioning_tokens(short), torch.tensor([[5, 6, 0, 0]])
+    )
+
+    # Longer than the frames: truncated, with a warning the first time.
+    long = torch.tensor([[5, 6, 7, 8, 9, 10]])
+    assert torch.equal(
+        model._conditioning_tokens(long), torch.tensor([[5, 6, 7, 8]])
+    )
+    assert model._chain_truncation_warned
+
+
+def test_database_search_tokens_are_not_gated():
+    """The gate must not reach a database search's candidate peptides.
+
+    There the tokens are the question being asked, not a conditioning
+    signal, so scaling them by a gate that starts at zero would erase the
+    candidate and score every peptide alike. ``_prepare_frames`` defaults
+    to leaving them alone, and only a caller that asks is gated.
+    """
+    model = _model().eval()
+    tokens = model.tokenizer.tokenize(["PEPTIDEK"], add_stop=True)
+    precursors = torch.tensor([[1000.0, 2.0, 501.0]])
+
+    with torch.no_grad():
+        ungated, _ = model.decoder._prepare_frames(
+            tokens, precursors=precursors
+        )
+        gated, _ = model.decoder._prepare_frames(
+            tokens, precursors=precursors, gate_tokens=True
+        )
+    assert not torch.allclose(ungated, gated), (
+        "with the gate at zero a gated pass loses the tokens, so the two "
+        "must differ -- otherwise the gate is reaching the database search"
+    )
+
+
+@pytest.mark.parametrize("chimera", [True, False])
+def test_other_modes_ignore_the_gate(chimera):
+    """The gate cannot touch the parallel or single-peptide models.
+
+    Both are controls for the chain and are trained from this branch, so
+    their predictions have to be the ones the branch made before the gate
+    existed. The gate is built on every decoder, but only a caller that
+    asks for it is gated, and neither of those modes asks: setting it to
+    anything at all must leave their logits untouched.
+    """
+    model = _model(chimera=chimera, chain=False, decoder_frames=40).eval()
+    batch = _spectrum_batch()
+
+    with torch.no_grad():
+        before, _ = model._forward_step(batch)
+        model.decoder.conditioning_gate.fill_(5.0)
+        after, _ = model._forward_step(batch)
+    assert torch.equal(before, after)
+
+
+def test_single_peptide_checkpoint_loads_into_the_chain():
+    """A checkpoint from before the gate loads, with the gate at zero.
+
+    The chain is warm-started from the pretrained non-chimeric NAR, whose
+    checkpoint was written on a branch with no conditioning gate.
+    ``load_from_checkpoint`` loads strictly, so without
+    ``on_load_checkpoint`` that warm start fails outright rather than
+    defaulting the parameter. Nothing else may differ: the gate is the
+    only weight the chain adds.
+    """
+    chain = _model(decoder_frames=20)
+    # The pretrained checkpoint as it exists: every weight but the gate.
+    state = {
+        key: value
+        for key, value in chain.state_dict().items()
+        if key != "decoder.conditioning_gate"
+    }
+    missing, unexpected = chain.load_state_dict(state, strict=False)
+    assert list(missing) == ["decoder.conditioning_gate"]
+    assert not list(unexpected)
+
+    # And the hook fills it in, so a strict load succeeds and the gate
+    # arrives closed -- the loaded model predicts as it was saved.
+    checkpoint = {"state_dict": dict(state)}
+    chain.on_load_checkpoint(checkpoint)
+    assert "decoder.conditioning_gate" in checkpoint["state_dict"]
+    assert float(checkpoint["state_dict"]["decoder.conditioning_gate"]) == 0.0
+    chain.load_state_dict(checkpoint["state_dict"], strict=True)
+
+
+def test_chain_data_and_prediction(tmp_path, mgf_chimera, tiny_config_chain):
+    """The whole chain path, from annotation file to PSMs.
+
+    The counterpart of ``test_chimera.py``'s end-to-end test: that the
+    dataset splits the annotation into two targets for chain mode too,
+    that a training step over a mixed batch is finite, and that the two
+    passes report at most one PSM each under one spectrum identifier.
+    """
+    config = Config(tiny_config_chain)
+    config.max_epochs = 1
+    config.n_layers = 1
+    config.dim_model = 32
+    config.dim_feedforward = 32
+    config.lance_dir = str(tmp_path / "lance")
+
+    runner = ModelRunner(config=config, output_dir=tmp_path)
+    runner.initialize_trainer(train=True)
+    runner.initialize_tokenizer()
+    runner.initialize_model(train=True)
+    runner.initialize_data_module([str(mgf_chimera)], [str(mgf_chimera)])
+    runner.loaders.setup()
+    batch = next(iter(runner.loaders.train_dataloader()))
+
+    # The chain reads the chimeric annotations, so both targets arrive.
+    assert "seq_2" in batch
+    truths_b = runner.model._detokenize_targets(batch["seq_2"])
+    # The fixture's last spectrum names one peptide; the others name two.
+    assert truths_b[-1] == ""
+    assert all(truths_b[i] for i in range(len(truths_b) - 1))
+
+    assert torch.isfinite(runner.model.training_step(batch))
+
+    psms = runner.model.predict_step(batch)
+    n_spectra = batch["seq"].shape[0]
+    assert 0 < len(psms) <= 2 * n_spectra
+    by_spectrum = collections.Counter(p.spectrum_id for p in psms)
+    assert all(count <= 2 for count in by_spectrum.values())
+    for spectrum_id, count in by_spectrum.items():
+        sequences = {p.sequence for p in psms if p.spectrum_id == spectrum_id}
+        assert len(sequences) == count  # deduplicated
+
+    # The reported charge has to yield a calculated m/z downstream.
+    runner.model.out_writer = ms_io.MztabWriter(str(tmp_path / "out.mztab"))
+    runner.model.on_predict_batch_end(psms)
+    assert len(runner.model.out_writer.psms) == len(psms)
+    assert all(np.isfinite(p.calc_mz) for p in runner.model.out_writer.psms)

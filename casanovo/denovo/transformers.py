@@ -81,6 +81,17 @@ class PeptideDecoder(AnalyteTransformerDecoder):
             d_model, self.token_encoder.num_embeddings + 1
         )
 
+        # Scales the token embeddings of a conditioning peptide, for the
+        # callers that ask for it with `gate_tokens=True`. Zero at
+        # initialization, so a decoder that has only ever seen blank frames
+        # starts out predicting exactly as it did before conditioning
+        # existed: de novo decoding feeds every frame token id 0, whose
+        # embedding row is `padding_idx` and held at zero, so rows 1 and up
+        # are still at their random initialization and would otherwise
+        # arrive as noise at every frame. The gate trains like any other
+        # parameter and opens as the conditioning earns its way in.
+        self.conditioning_gate = torch.nn.Parameter(torch.zeros(1))
+
         # The layers after which this decoder also scores its own hidden
         # states, for an auxiliary CTC loss each. Scoring reuses the output
         # layer, so no layer here grows the model, and a checkpoint trained
@@ -105,6 +116,7 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         memory: torch.Tensor | None,
         memory_key_padding_mask: torch.Tensor | None = None,
         memory_mask: torch.Tensor | None = None,
+        gate_tokens: bool = False,
         **kwargs: dict,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """
@@ -132,7 +144,9 @@ class PeptideDecoder(AnalyteTransformerDecoder):
             auxiliary CTC losses. Empty when the list is, in which case
             the scores match ``forward`` exactly.
         """
-        encoded, tgt_mask = self._prepare_frames(tokens, *args, **kwargs)
+        encoded, tgt_mask = self._prepare_frames(
+            tokens, *args, gate_tokens=gate_tokens, **kwargs
+        )
         intermediates = []
         for depth, layer in enumerate(self.transformer_decoder.layers, 1):
             encoded = layer(
@@ -187,6 +201,7 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         self,
         tokens: torch.Tensor | None,
         *args: torch.Tensor,
+        gate_tokens: bool = False,
         **kwargs: dict,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -198,6 +213,14 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         id 0, ``padding_idx``, whose embedding is zero. That marked every
         frame as padding, so no frame could attend to another, when none
         of them is padding.
+
+        ``gate_tokens`` scales the token embeddings by
+        ``conditioning_gate``, for a caller that feeds a conditioning
+        peptide through the frames' own token inputs. It defaults to False
+        so that database search, which hands this method real candidate
+        peptides, is unaffected: there the tokens are the question being
+        asked, not a conditioning signal, and scaling them by a gate that
+        starts at zero would erase it.
         """
         if tokens is None:
             # No frames, only the precursor token: one empty row per
@@ -207,6 +230,10 @@ class PeptideDecoder(AnalyteTransformerDecoder):
                 (precursors.shape[0], 0), dtype=torch.long, device=self.device
             )
         encoded = self.token_encoder(tokens)
+        if gate_tokens:
+            encoded = self.conditioning_gate * encoded
+        # The gate never reaches the precursor token: scaling that would
+        # change what an unconditioned pass predicts.
         global_token = self.global_token_hook(tokens, *args, **kwargs)
         encoded = torch.cat([global_token[:, None, :], encoded], dim=1)
         encoded = self.positional_encoder(encoded)
@@ -225,6 +252,7 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         memory_mask: torch.Tensor | None = None,
         tgt_mask: torch.Tensor | None = None,
         tgt_key_padding_mask: torch.Tensor | None = None,
+        gate_tokens: bool = False,
         **kwargs: dict,
     ) -> torch.Tensor:
         """
@@ -241,7 +269,9 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         padded to a common length, as in a database search. Nothing can
         infer which case applies, since both pad with token 0.
         """
-        encoded, full_mask = self._prepare_frames(tokens, *args, **kwargs)
+        encoded, full_mask = self._prepare_frames(
+            tokens, *args, gate_tokens=gate_tokens, **kwargs
+        )
         if tgt_key_padding_mask is not None:
             # Position 0 holds the precursor token, never padding.
             tgt_key_padding_mask = torch.cat(

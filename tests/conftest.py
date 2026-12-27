@@ -528,6 +528,27 @@ def tiny_config_chimera(tmp_path):
 
 
 @pytest.fixture
+def tiny_config_chain(tmp_path):
+    """A config file for a tiny conditional-chain model.
+
+    The chain reads the same two-peptide annotations as chimeric mode and
+    needs a charge range for the same reason, but it decodes one peptide
+    per pass over all of the frames, so it needs only one peptide's worth
+    of them.
+    """
+    return _get_config_file(
+        tmp_path,
+        "config_chain.yml",
+        additional_cfg={
+            "chimera": False,
+            "chain": True,
+            "charge_range": [1, 4],
+            "decoder_frames": 100,
+        },
+    )
+
+
+@pytest.fixture
 def tiny_config_db(tmp_path):
     """A config file for a db search."""
     return _get_config_file(

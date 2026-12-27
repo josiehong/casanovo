@@ -554,8 +554,11 @@ class ModelRunner:
         """Initialize the peptide tokenizer."""
         # The chimera tokenizers differ only in splitting a "PEP1:PEP2"
         # annotation into its two peptides. They add no residue, so the
-        # alphabet and the vocabulary are the same either way.
-        if self.config.chimera:
+        # alphabet and the vocabulary are the same either way. Chain mode
+        # reads the same two-peptide annotations, so it needs them too: it
+        # differs from chimeric mode in how the two peptides are decoded,
+        # not in how they are written down.
+        if self.config.chimera or self.config.chain:
             tokenizer_clss = (
                 MskbChimeraTokenizer
                 if self.config.massivekb_tokenizer
@@ -604,6 +607,7 @@ class ModelRunner:
             decoder_frames=self.config.decoder_frames,
             chimera=self.config.chimera,
             chimera_max_peak_iou=self.config.chimera_max_peak_iou,
+            chain=self.config.chain,
             top_match=self.config.top_match,
             n_log=self.config.n_log,
             max_charge=self.config.max_charge,
@@ -638,6 +642,7 @@ class ModelRunner:
             decoder_frames=self.config.decoder_frames,
             chimera=self.config.chimera,
             chimera_max_peak_iou=self.config.chimera_max_peak_iou,
+            chain=self.config.chain,
             top_match=self.config.top_match,
             n_log=self.config.n_log,
             warmup_iters=self.config.warmup_iters,

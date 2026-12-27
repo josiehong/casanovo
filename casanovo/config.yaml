@@ -63,6 +63,7 @@ max_peptide_len: 100
 # prepends a precursor token, which this does not count, so it runs one
 # position wider. Chimeric mode splits these frames into two equal slots, one
 # peptide each, so it must then be even and at least twice max_peptide_len.
+# Chain mode does not split them, so one peptide's worth is enough.
 decoder_frames: 200
 # Sequence the two co-fragmented peptides of a chimeric spectrum, one in each
 # half of the decoder frames, instead of a single peptide across all of them.
@@ -71,8 +72,26 @@ decoder_frames: 200
 # set: the two co-isolated precursors rarely share the annotated charge, so
 # each half has to find its own.
 chimera: true
-# Chimeric mode only. Two predictions on one spectrum that explain mostly the
-# same fragment peaks are two variants of one peptide, not two peptides. Each
+# Sequence the two co-fragmented peptides by running the decoder twice over
+# all of the frames, the second pass conditioned on the first pass's peptide
+# through the frames' own token inputs, instead of in two parallel slots of
+# one pass. Reads the same "PEP1:PEP2" annotations as chimeric mode, and is
+# mutually exclusive with it. A spectrum annotated with one peptide trains
+# the first pass only: the second has nothing to be conditioned on and no
+# target to reach. Which annotated peptide the first pass is trained toward
+# is decided by the first pass itself, by length-normalized CTC loss, so the
+# written order carries no meaning. Needs charge_range set, as chimeric mode
+# does and for the same reason.
+#
+# Off by default, with chimera on, so that every config written for this
+# branch before the chain existed still means what it meant: a config that
+# turns chimera on and says nothing about the chain would otherwise ask for
+# both at once, which is refused. A chain run sets chimera false, chain true
+# and decoder_frames 100, all three together.
+chain: false
+# Chimeric and chain modes only. Two predictions on one spectrum that explain
+# mostly the same fragment peaks are two variants of one peptide, not two
+# peptides. Each
 # peptide's b and y ions (fragment charges 1 to min(2, precursor charge - 1))
 # are matched to the spectrum's peaks within 20 ppm, and when the IoU of the
 # two sets of matched peaks (by peak count, not intensity) exceeds this value,

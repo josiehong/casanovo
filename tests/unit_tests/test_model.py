@@ -1437,7 +1437,7 @@ def test_validation_withholds_short_predictions(monkeypatch):
     monkeypatch.setattr(
         model,
         "_ctc_losses",
-        lambda batch: (*[torch.tensor(1.0)] * 2, None, torch.ones(1)),
+        lambda batch: (*[torch.tensor(1.0)] * 2, None, torch.ones(1), None),
     )
     seen = {}
 

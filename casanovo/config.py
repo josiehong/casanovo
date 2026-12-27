@@ -33,6 +33,7 @@ _config_deprecated = dict(
 # user config to list every key).
 _config_optional = frozenset(
     {
+        "chain",
         "charge_range",
         "chimera",
         "chimera_max_peak_iou",
@@ -111,6 +112,7 @@ class Config:
         decoder_frames=int,
         chimera=bool,
         chimera_max_peak_iou=float,
+        chain=bool,
         predict_batch_size=int,
         top_match=int,
         accelerator=str,
@@ -243,6 +245,14 @@ class Config:
         # longest peptide considered. Repeats need one more each, which
         # only the data knows; training warns about those. Chimeric mode
         # splits the frames into two slots, so each peptide gets half.
+        # Chain mode does not split them: it decodes one peptide per pass,
+        # over all of the frames, so one peptide's worth is enough.
+        if self._params["chimera"] and self._params["chain"]:
+            raise ValueError(
+                "chimera and chain are alternative ways to sequence two "
+                "peptides from one spectrum -- two slots of one decoder "
+                "pass, or two conditioned passes -- so enable at most one"
+            )
         frames = self._params["decoder_frames"]
         needed = self._params["max_peptide_len"]
         if self._params["chimera"]:

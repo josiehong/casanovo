@@ -79,19 +79,30 @@ chimera: true
 # exclusive with it. Needs charge_range set, as chimeric mode does and for
 # the same reason.
 #
-# The encoder and the first pass's decoder are frozen at the weights they
-# were warm-started from and kept in evaluation mode, so the pretrained
-# model's predictions are unchanged for the whole run; a second decoder,
-# initialized from the same weights, is the only thing that trains. It
-# trains on two-peptide spectra alone, conditioned on the peptide the frozen
-# pass accounts for and targeted at the other -- which is decided by the
-# frozen pass, by length-normalized CTC loss, so the written order carries
-# no meaning. A spectrum annotated with one peptide contributes nothing: it
-# has no second target, and training the pass toward silence would suppress
-# the second peptides the mode exists to find.
+# Both passes share every parameter, the conditioning gate included. Only
+# the spectra annotated with two peptides train the model, and each of them
+# contributes both passes: the first pass against the peptide it explains
+# better -- which is how the assignment is made, so the written order
+# carries no meaning -- and the conditioned pass against the other. A
+# spectrum annotated with one peptide contributes nothing, having no second
+# target; training the conditioned pass toward silence would suppress the
+# second peptides the mode exists to find.
 #
-# Chain mode therefore needs a warm start (--model). From scratch it trains
-# a second decoder against a random first pass, which is not the experiment.
+# Keeping the first pass's loss is what makes the objective well-posed, not
+# just safe. The gate starts shut, so at the first step both passes produce
+# identical logits from identical weights: a second-pass-only objective
+# would be asking the unconditioned decoder to emit the second peptide, and
+# the cheapest descent direction would be a first-pass regression. With both
+# losses in, one set of logits is asked to be two different peptides at
+# once, and the only way out of that conflict is to open the gate.
+#
+# The trunk is shared even so, and the finetune sees chimeric spectra only,
+# so watch valid_CTCLoss_pass1_single -- which a validation file has to hold
+# single-peptide spectra to populate at all.
+#
+# Chain mode needs a warm start (--model): from scratch there is no
+# pretrained first pass to condition on or to protect, which is not the
+# experiment.
 #
 # Off by default, with chimera on, so that every config written for this
 # branch before the chain existed still means what it meant: a config that

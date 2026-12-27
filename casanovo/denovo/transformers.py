@@ -91,10 +91,10 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         # arrive as noise at every frame. The gate trains like any other
         # parameter and opens as the conditioning earns its way in.
         #
-        # Every decoder carries one so that checkpoints keep a single
-        # shape, but only a conditioned pass uses it: in `Spec2Pep`'s
-        # chain that is the second decoder alone, and the frozen first
-        # decoder's gate is never read.
+        # Only a conditioned pass uses it: in `Spec2Pep`'s chain both
+        # passes run this one decoder, and the unconditioned pass leaves
+        # the gate out of the call, so its logits never depend on the
+        # gate's value however far it has opened.
         self.conditioning_gate = torch.nn.Parameter(torch.zeros(1))
 
         # The layers after which this decoder also scores its own hidden

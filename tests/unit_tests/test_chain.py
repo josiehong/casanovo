@@ -1,15 +1,16 @@
 """Unit tests for the conditional peptide chain.
 
-Chain mode decodes two co-fragmented peptides in two decoder passes
-rather than in two parallel slots of one pass (``test_chimera.py``). The
-first pass is the pretrained non-chimeric model, frozen; a second
-decoder, initialized from it, learns the second peptide conditioned on
-the first through the frames' own token inputs.
+Chain mode decodes two co-fragmented peptides by running one decoder
+twice, the second pass conditioned on the first pass's peptide through
+the frames' own token inputs, rather than in two parallel slots of one
+pass (``test_chimera.py``). Both passes share every parameter.
 
-Most of what is tested here is that the freeze holds: the experiment's
-premise is that the pretrained model's predictions are untouched, so a
-gradient reaching them is not a regression in a metric but a refutation
-of the design.
+Only the two-peptide spectra train the model, and each contributes both
+passes. Keeping the first pass's loss is what makes that objective
+well-posed rather than merely safe: with the gate shut the two passes
+compute the same function, so a second-pass-only objective would be
+asking the unconditioned decoder to emit the second peptide. Several
+tests below pin that structure down.
 """
 
 import collections
@@ -102,52 +103,31 @@ def test_chimera_and_chain_are_exclusive():
         _model(chimera=True, chain=True)
 
 
-# --- The freeze -----------------------------------------------------
+# --- One decoder, shared --------------------------------------------
 
 
-def test_pretrained_modules_are_frozen():
-    """Only the second decoder trains.
+def test_the_chain_adds_no_parameters_but_the_gate():
+    """Both passes run the same decoder.
 
-    The encoder and the first decoder are the pretrained model this
-    experiment adds to, so no gradient may be collected for them at all.
+    A second decoder would be a few hundred million parameters answering
+    to the two-peptide spectra alone -- far more freedom than that many
+    examples can constrain -- and would stop inheriting what the
+    pretrained model knows. The gate is the only weight the mode adds.
     """
-    model = _model()
-    assert not any(p.requires_grad for p in model.encoder.parameters())
-    assert not any(p.requires_grad for p in model.decoder.parameters())
-    assert all(p.requires_grad for p in model.decoder_2.parameters())
+    chain = _model()
+    single = _model(chain=False, decoder_frames=20)
+    assert not hasattr(chain, "decoder_2")
+    added = set(chain.state_dict()) - set(single.state_dict())
+    assert added == set()
+    assert "decoder.conditioning_gate" in chain.state_dict()
 
 
-def test_frozen_modules_stay_in_eval_mode():
-    """``train()`` must not switch the frozen modules back on.
+def test_both_passes_train_the_shared_trunk():
+    """Gradients reach the encoder and the decoder from both passes.
 
-    Dropout survives ``requires_grad_(False)``: left in training mode the
-    frozen pass would predict something different every step, so the
-    assignment the second pass trains under would wander and would differ
-    from what the same weights predict at inference.
-    """
-    model = _model(dropout=0.1)
-    model.train()
-    assert not model.encoder.training
-    assert not model.decoder.training
-    assert model.decoder_2.training
-
-
-def test_only_the_second_decoder_is_optimized():
-    """The optimizer is given the trainable parameters and no others."""
-    model = _model()
-    (optimizer,), _ = model.configure_optimizers()
-    optimized = {
-        id(p) for group in optimizer.param_groups for p in group["params"]
-    }
-    assert optimized == {id(p) for p in model.decoder_2.parameters()}
-
-
-def test_gradients_reach_only_the_second_decoder():
-    """A backward pass leaves the pretrained weights without gradients.
-
-    The strongest statement the test suite can make about the design:
-    whatever the second decoder learns, nothing of it arrives at the
-    model it was started from.
+    The counterpart of the sharing: this is a finetune, so there is
+    nothing frozen, and the price of that is what the first pass's
+    diagnostics are there to measure.
     """
     model = _model()
     batch = _annotated_batch(
@@ -156,59 +136,13 @@ def test_gradients_reach_only_the_second_decoder():
     loss, _, _, _ = model._chain_losses(batch)
     loss.backward()
 
-    for name, parameter in model.encoder.named_parameters():
-        assert parameter.grad is None, f"encoder.{name} took a gradient"
-    for name, parameter in model.decoder.named_parameters():
-        assert parameter.grad is None, f"decoder.{name} took a gradient"
     assert any(
         p.grad is not None and float(p.grad.abs().sum()) > 0.0
-        for p in model.decoder_2.parameters()
+        for p in model.encoder.parameters()
     )
-
-
-def test_first_pass_logits_survive_a_training_step():
-    """Training does not move the first pass's predictions.
-
-    What the experiment promises: the pretrained model performs exactly
-    as its checkpoint does, before and after. Checked on the logits
-    rather than on a loss, since a loss could be unchanged by chance.
-    """
-    model = _model()
-    batch = _annotated_batch(
-        model, [("PEPTIDEK", "LESLIEK"), ("LESLIEK", "PEPTIDEK")]
-    )
-    mzs, ints, precursors, _ = model._process_batch(batch)
-
-    model.eval()
-    before, _, logits_before = model._frozen_first_pass(mzs, ints, precursors)
-
-    # One real optimizer step on the second decoder.
-    model.train()
-    (optimizer,), _ = model.configure_optimizers()
-    loss, _, _, _ = model._chain_losses(batch)
-    loss.backward()
-    optimizer.step()
-
-    model.eval()
-    after, _, logits_after = model._frozen_first_pass(mzs, ints, precursors)
-    assert torch.equal(before, after), "the encoder's output moved"
-    assert torch.equal(logits_before, logits_after)
-
-
-def test_the_second_decoder_starts_as_a_copy_of_the_first():
-    """Its weights come from the pretrained decoder, not from scratch.
-
-    The two-peptide spectra are a small minority of the data; a decoder
-    initialized from nothing would have no chance on them.
-    """
-    model = _model()
-    first = dict(model.decoder.named_parameters())
-    for name, parameter in model.decoder_2.named_parameters():
-        assert torch.equal(parameter, first[name]), name
-    # Copies, not the same tensors: the point is that they can diverge.
-    assert all(
-        parameter is not first[name]
-        for name, parameter in model.decoder_2.named_parameters()
+    assert any(
+        p.grad is not None and float(p.grad.abs().sum()) > 0.0
+        for p in model.decoder.parameters()
     )
 
 
@@ -222,28 +156,25 @@ def test_gate_starts_closed_and_the_second_pass_matches_the_first():
     embedding rows are still at their pretrained values -- de novo
     decoding only ever looks up ``padding_idx``, whose row is held at
     zero, so rows 1 and up were never trained -- and without the gate a
-    conditioning peptide would arrive as noise at every frame. With it
-    closed, and the second decoder a copy of the first, the second pass
-    starts out reproducing the pretrained logits.
+    conditioning peptide would arrive as noise at every frame and move
+    the first pass through the shared trunk from step one. ``dropout``
+    is 0, so the equality is exact rather than approximate.
 
-    Asserted in two parts, because only the first is exact. Conditioning
-    a closed gate changes the second decoder's own logits by nothing at
-    all: ``dropout`` is 0 and a zero gate zeroes the embeddings the
-    frames would otherwise carry, which is the claim the gate makes.
-    Agreement between the *two* decoders is float32-close rather than
-    bit-identical even though their weights are bit-identical -- the
-    transformer kernels are not deterministic across two separately
-    allocated copies of the same weights -- so the second pass starts
-    where the pretrained model is to within round-off, not on top of it.
+    This is also why the first pass's loss has to stay in the objective:
+    at initialization the two passes are the same function of the same
+    weights, so nothing distinguishes "train the conditioned pass toward
+    B" from "retrain the decoder to emit B".
     """
     model = _model().eval()
-    assert float(model.decoder_2.conditioning_gate) == 0.0
+    assert float(model.decoder.conditioning_gate) == 0.0
 
     batch = _spectrum_batch()
-    mzs, ints, precursors, _ = model._process_batch(batch)
+    # Both passes in the same grad context: the transformer takes a
+    # different kernel path with autograd enabled, so comparing across
+    # that boundary would differ in the last bits for no useful reason.
     with torch.no_grad():
-        memories, mem_masks, pretrained = model._frozen_first_pass(
-            mzs, ints, precursors
+        memories, mem_masks, precursors, unconditioned, _ = (
+            model._chain_first_pass(batch)
         )
         # A real peptide at every frame, which a trained gate would act on.
         cond = model.tokenizer.tokenize(["PEPTIDEK"] * 2, add_stop=True)
@@ -254,11 +185,7 @@ def test_gate_starts_closed_and_the_second_pass_matches_the_first():
             cond_tokens=model._conditioning_tokens(cond),
             second=True,
         )
-        unconditioned, _ = model._decode_pass(
-            memories, mem_masks, precursors, second=True
-        )
     assert torch.equal(conditioned, unconditioned)
-    assert torch.allclose(conditioned, pretrained, atol=1e-6)
 
 
 def test_open_gate_changes_the_conditioned_pass():
@@ -269,13 +196,12 @@ def test_open_gate_changes_the_conditioned_pass():
     """
     model = _model().eval()
     with torch.no_grad():
-        model.decoder_2.conditioning_gate.fill_(1.0)
+        model.decoder.conditioning_gate.fill_(1.0)
 
     batch = _spectrum_batch()
-    mzs, ints, precursors, _ = model._process_batch(batch)
     with torch.no_grad():
-        memories, mem_masks, unconditioned = model._frozen_first_pass(
-            mzs, ints, precursors
+        memories, mem_masks, precursors, unconditioned, _ = (
+            model._chain_first_pass(batch)
         )
         cond = model.tokenizer.tokenize(["PEPTIDEK"] * 2, add_stop=True)
         conditioned, _ = model._decode_pass(
@@ -300,19 +226,18 @@ def test_gate_receives_gradient():
     )
     loss, _, _, _ = model._chain_losses(batch)
     loss.backward()
-    gradient = model.decoder_2.conditioning_gate.grad
+    gradient = model.decoder.conditioning_gate.grad
     assert gradient is not None
     assert float(gradient.abs().sum()) > 0.0
-    # And the frozen decoder's own gate, which nothing reads, stays put.
-    assert model.decoder.conditioning_gate.grad is None
 
 
-def test_the_frozen_decoder_refuses_a_conditioning_peptide():
+def test_an_unconditioned_pass_refuses_a_conditioning_peptide():
     """Conditioning the first pass is a bug, not an option.
 
-    Its gate is never applied, so the peptide would arrive ungated, at
-    full strength, through weights that have never seen one -- and would
-    silently change the predictions the whole design rests on.
+    It is the same decoder, but an unconditioned call leaves the gate
+    out, so the peptide would arrive ungated, at full strength, through
+    embedding rows the pretrained model never trained -- and would
+    silently change the predictions the first pass is measured on.
     """
     model = _model().eval()
     batch = _spectrum_batch()
@@ -329,17 +254,33 @@ def test_the_frozen_decoder_refuses_a_conditioning_peptide():
             )
 
 
+def test_the_first_pass_logits_do_not_depend_on_the_gate():
+    """However far the gate opens, pass 1 is unchanged by it.
+
+    The passes share the gate, so this is what keeps `CTCLoss_pass1` a
+    measurement of the trunk rather than of the gate: a drift in it means
+    the weights moved, which is the thing worth knowing.
+    """
+    model = _model().eval()
+    batch = _spectrum_batch()
+    with torch.no_grad():
+        *_, before, _ = model._chain_first_pass(batch)
+        model.decoder.conditioning_gate.fill_(5.0)
+        *_, after, _ = model._chain_first_pass(batch)
+    assert torch.equal(before, after)
+
+
 # --- Targets, assignment and the objective --------------------------
 
 
 def test_single_label_contributes_nothing_to_the_objective():
     """A single-peptide annotation trains nothing.
 
-    It has nothing to condition the second pass on and no target for it
-    to reach, and training it toward silence would suppress the second
-    peptides this model exists to find. The first pass is frozen, so
-    there is nothing else such a spectrum could contribute: its second
-    pass is not even run.
+    This is a finetune on the chimeric spectra: a single-peptide
+    annotation has nothing to condition the second pass on and no target
+    for it to reach, and training it toward silence would suppress the
+    second peptides this model exists to find. Its second pass is not
+    even run, and its first pass is reported but not optimized.
     """
     model = _model()
     batch = _annotated_batch(model, [("PEPTIDEK", ""), ("LESLIEK", "")])
@@ -362,18 +303,32 @@ def test_single_label_contributes_nothing_to_the_objective():
     # rather than an error about a loss with no gradient.
     assert float(loss) == 0.0
     assert loss.requires_grad
-    # The frozen pass is still reported, on every spectrum.
-    assert float(extra["CTCLoss_pass1"]) > 0.0
+    # The first pass is still measured, which is the whole point of
+    # keeping single-peptide spectra in a validation file.
+    assert float(extra["CTCLoss_pass1_all"]) > 0.0
     assert float(extra["CTCLoss_pass1_single"]) > 0.0
     assert float(extra["CTCLoss_pass1_chimeric"]) == 0.0
 
 
-def test_the_objective_is_the_second_pass_over_two_peptide_spectra():
-    """The loss is the second pass's, on the double labels alone.
+def test_a_single_label_batch_moves_nothing():
+    """And the no-op is real: no parameter takes a gradient from it."""
+    model = _model()
+    batch = _annotated_batch(model, [("PEPTIDEK", ""), ("LESLIEK", "")])
+    loss, _, _, _ = model._chain_losses(batch)
+    loss.backward()
+    assert all(
+        p.grad is None or float(p.grad.abs().sum()) == 0.0
+        for p in model.parameters()
+    )
 
-    The first pass's loss is reported but not optimized: including it
-    would be asking the frozen model to improve, which it cannot, and
-    would hide the second pass's progress behind a constant.
+
+def test_the_objective_is_both_passes_over_two_peptide_spectra():
+    """Per chimeric spectrum: the mean of the two passes' losses.
+
+    ``L = sum[l1(A) + l2(B)] / (2 * n_chimeric)``. Both terms are in, so
+    the conflict between them is what opens the gate; dividing by
+    peptides rather than spectra keeps the number on the same scale as a
+    single-peptide run's CTC loss.
     """
     model = _model()
     batch = _annotated_batch(
@@ -384,13 +339,51 @@ def test_the_objective_is_the_second_pass_over_two_peptide_spectra():
     assert float(extra["chain_n_double"]) == 1.0
     assert per_spectrum.shape == (1,)
     assert torch.allclose(loss, per_spectrum.mean())
-    # Reported for both label classes, and over the batch as a whole.
+    # The two passes average to the objective, over the chimeric spectra.
+    assert torch.allclose(
+        loss,
+        (extra["CTCLoss_pass1"] + extra["CTCLoss_pass2"]) / 2,
+    )
+    # And pass 1 is reported for both label classes besides.
     assert float(extra["CTCLoss_pass1_single"]) > 0.0
     assert float(extra["CTCLoss_pass1_chimeric"]) > 0.0
 
 
-def test_assignment_follows_the_frozen_first_pass():
-    """The frozen pass picks which annotated peptide it accounts for.
+def test_the_first_pass_loss_is_in_the_objective():
+    """Not just logged: it must carry gradient.
+
+    The anchor is what makes the objective well-posed, so a refactor that
+    detached it -- leaving the diagnostic intact and the training broken
+    -- has to fail here.
+    """
+    model = _model()
+    batch = _annotated_batch(model, [("PEPTIDEK", "LESLIEK")])
+
+    # With the conditioned pass's contribution removed, a gradient can
+    # only have come through the first pass's loss.
+    real = model._decode_pass
+    calls = {"n": 0}
+
+    def detach_second(*args, **kwargs):
+        scores, intermediates = real(*args, **kwargs)
+        if kwargs.get("second"):
+            calls["n"] += 1
+            scores = scores.detach()
+            intermediates = [one.detach() for one in intermediates]
+        return scores, intermediates
+
+    model._decode_pass = detach_second
+    loss, _, _, _ = model._chain_losses(batch)
+    loss.backward()
+    assert calls["n"] == 1
+    assert any(
+        p.grad is not None and float(p.grad.abs().sum()) > 0.0
+        for p in model.decoder.parameters()
+    )
+
+
+def test_assignment_follows_the_first_pass():
+    """The first pass picks which annotated peptide it accounts for.
 
     Not the order the annotation was written in: the remaining one is
     what the second decoder is trained toward. The logits here are built
@@ -441,8 +434,8 @@ def test_the_second_pass_is_conditioned_on_the_assigned_peptide():
 
     assert len(seen) == 2
     assert seen[0] is None
-    # Whichever peptide the frozen pass did not account for, laid out
-    # over the frames exactly as the target carries it.
+    # Whichever peptide the first pass accounts for, laid out over the
+    # frames exactly as the target carries it.
     assigned = {tuple(int(t) for t in row if t) for row in batch["seq"]} | {
         tuple(int(t) for t in row if t) for row in batch["seq_2"]
     }
@@ -533,7 +526,6 @@ def test_other_modes_ignore_the_gate(chimera):
     anything at all must leave their logits untouched.
     """
     model = _model(chimera=chimera, chain=False, decoder_frames=40).eval()
-    assert model.decoder_2 is None
     batch = _spectrum_batch()
 
     with torch.no_grad():
@@ -544,68 +536,47 @@ def test_other_modes_ignore_the_gate(chimera):
 
 
 def test_single_peptide_checkpoint_loads_into_the_chain():
-    """The warm start: one pretrained decoder becomes two.
+    """A checkpoint from before the gate loads, with the gate at zero.
 
-    The chain starts from the pretrained non-chimeric NAR, whose
-    checkpoint holds one decoder and no conditioning gate.
+    The chain is warm-started from the pretrained non-chimeric NAR, whose
+    checkpoint was written on a branch with no conditioning gate.
     ``load_from_checkpoint`` loads strictly, so without
     ``on_load_checkpoint`` that warm start fails outright rather than
-    defaulting the new parameters. The hook has to supply exactly two
-    things: the second decoder, copied from the first, and a closed gate.
+    defaulting the parameter. Nothing else may differ: the gate is the
+    only weight the chain adds.
     """
     chain = _model(decoder_frames=20)
-    # The pretrained checkpoint as it exists: one decoder, no gate.
+    # The pretrained checkpoint as it exists: every weight but the gate.
     state = {
         key: value
         for key, value in chain.state_dict().items()
-        if not key.startswith("decoder_2.")
-        and key != "decoder.conditioning_gate"
+        if key != "decoder.conditioning_gate"
     }
     missing, unexpected = chain.load_state_dict(state, strict=False)
+    assert list(missing) == ["decoder.conditioning_gate"]
     assert not list(unexpected)
-    assert set(missing) == {
-        key
-        for key in chain.state_dict()
-        if key.startswith("decoder_2.") or key == "decoder.conditioning_gate"
-    }
 
-    # And the hook fills them in, so a strict load succeeds.
+    # And the hook fills it in, so a strict load succeeds and the gate
+    # arrives closed -- the loaded model predicts as it was saved.
     checkpoint = {"state_dict": dict(state)}
     chain.on_load_checkpoint(checkpoint)
-    filled = checkpoint["state_dict"]
-    chain.load_state_dict(filled, strict=True)
-
-    # Both gates arrive closed: the loaded model predicts as it was saved.
-    assert float(filled["decoder.conditioning_gate"]) == 0.0
-    assert float(filled["decoder_2.conditioning_gate"]) == 0.0
-    # And the second decoder is the checkpoint's own decoder.
-    for key, value in state.items():
-        if key.startswith("decoder."):
-            mirror = f"decoder_2.{key[len('decoder.'):]}"
-            assert torch.equal(filled[mirror], value), mirror
+    assert float(checkpoint["state_dict"]["decoder.conditioning_gate"]) == 0.0
+    chain.load_state_dict(checkpoint["state_dict"], strict=True)
 
 
-def test_a_chain_checkpoint_round_trips():
-    """A checkpoint that already has both decoders is loaded as written.
+def test_a_trained_gate_is_loaded_as_written():
+    """The hook fills a gap; it must not reset a gate that was trained.
 
-    The hook fills gaps; it must not overwrite a second decoder that was
-    trained, or the chain could never be resumed or evaluated.
+    Otherwise the chain could never be resumed or evaluated: every load
+    would shut the conditioning off again.
     """
     chain = _model(decoder_frames=20)
     with torch.no_grad():
-        chain.decoder_2.conditioning_gate.fill_(0.75)
-        for parameter in chain.decoder_2.parameters():
-            parameter.add_(0.1)
+        chain.decoder.conditioning_gate.fill_(0.75)
 
     checkpoint = {"state_dict": dict(chain.state_dict())}
-    trained = {
-        key: value.clone()
-        for key, value in checkpoint["state_dict"].items()
-        if key.startswith("decoder_2.")
-    }
     chain.on_load_checkpoint(checkpoint)
-    for key, value in trained.items():
-        assert torch.equal(checkpoint["state_dict"][key], value), key
+    assert float(checkpoint["state_dict"]["decoder.conditioning_gate"]) == 0.75
 
 
 def test_chain_data_and_prediction(tmp_path, mgf_chimera, tiny_config_chain):

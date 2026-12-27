@@ -72,16 +72,26 @@ decoder_frames: 200
 # set: the two co-isolated precursors rarely share the annotated charge, so
 # each half has to find its own.
 chimera: true
-# Sequence the two co-fragmented peptides by running the decoder twice over
-# all of the frames, the second pass conditioned on the first pass's peptide
-# through the frames' own token inputs, instead of in two parallel slots of
-# one pass. Reads the same "PEP1:PEP2" annotations as chimeric mode, and is
-# mutually exclusive with it. A spectrum annotated with one peptide trains
-# the first pass only: the second has nothing to be conditioned on and no
-# target to reach. Which annotated peptide the first pass is trained toward
-# is decided by the first pass itself, by length-normalized CTC loss, so the
-# written order carries no meaning. Needs charge_range set, as chimeric mode
-# does and for the same reason.
+# Sequence the two co-fragmented peptides in two decoder passes over all of
+# the frames, the second conditioned on the first pass's peptide through the
+# frames' own token inputs, instead of in two parallel slots of one pass.
+# Reads the same "PEP1:PEP2" annotations as chimeric mode, and is mutually
+# exclusive with it. Needs charge_range set, as chimeric mode does and for
+# the same reason.
+#
+# The encoder and the first pass's decoder are frozen at the weights they
+# were warm-started from and kept in evaluation mode, so the pretrained
+# model's predictions are unchanged for the whole run; a second decoder,
+# initialized from the same weights, is the only thing that trains. It
+# trains on two-peptide spectra alone, conditioned on the peptide the frozen
+# pass accounts for and targeted at the other -- which is decided by the
+# frozen pass, by length-normalized CTC loss, so the written order carries
+# no meaning. A spectrum annotated with one peptide contributes nothing: it
+# has no second target, and training the pass toward silence would suppress
+# the second peptides the mode exists to find.
+#
+# Chain mode therefore needs a warm start (--model). From scratch it trains
+# a second decoder against a random first pass, which is not the experiment.
 #
 # Off by default, with chimera on, so that every config written for this
 # branch before the chain existed still means what it meant: a config that

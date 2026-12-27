@@ -1,6 +1,7 @@
 """A de novo peptide sequencing model."""
 
 import collections
+import copy
 import inspect
 import itertools
 import logging
@@ -187,9 +188,11 @@ class Spec2Pep(pl.LightningModule):
         is dropped as a variant of the other (`_select_chimera`). `None`
         keeps both whatever their overlap.
     chain : bool
-        Sequence two co-fragmented peptides per spectrum by running the
-        decoder twice, the second pass conditioned on the first pass's
-        peptide, instead of in two parallel slots of one pass. Mutually
+        Sequence two co-fragmented peptides per spectrum in two decoder
+        passes, instead of in two parallel slots of one pass. The encoder
+        and the first pass's decoder are frozen at their pretrained
+        weights; a second decoder, initialized from the same weights,
+        learns the second peptide conditioned on the first. Mutually
         exclusive with ``chimera``. The frames are not split, so
         ``decoder_frames`` need only cover one peptide.
     **kwargs : Dict
@@ -353,7 +356,7 @@ class Spec2Pep(pl.LightningModule):
         # pass, and `decoder_frames` need only cover one peptide.
         #
         # The two modes are alternatives, not layers: `chimera` splits the
-        # frames and scores both slot assignments, `chain` runs the decoder
+        # frames and scores both slot assignments, `chain` runs a decoder
         # twice. They share the two-peptide data path -- the tokenizer that
         # splits "PEP1:PEP2" and the `seq_2` target -- and nothing else.
         self.chain = chain
@@ -365,6 +368,28 @@ class Spec2Pep(pl.LightningModule):
         # Conditioning a pass on a peptide longer than the frames would
         # silently drop its tail, so say so once if the data holds any.
         self._chain_truncation_warned = False
+        # The second pass gets a decoder of its own, so that learning the
+        # second peptide cannot cost anything on the first. The pretrained
+        # model is the thing this experiment is trying to add to, not
+        # trade against: sharing the parameters would let the second
+        # peptide's gradients move the predictions the first pass makes,
+        # and no diagnostic afterwards could separate a real gain from a
+        # first-pass regression paid for it.
+        #
+        # Copied rather than built, so the two decoders are identical in
+        # architecture and in weights from the start, whether or not a
+        # checkpoint follows; `on_load_checkpoint` then warm-starts both
+        # from the same pretrained decoder.
+        self.decoder_2 = None
+        if chain:
+            self.decoder_2 = copy.deepcopy(self.decoder)
+            # Frozen, in requires_grad and in train(): the encoder and the
+            # first decoder are the pretrained model, and this experiment
+            # only adds to it. Freezing them is also what makes the first
+            # pass's assignment a fixed property of the data rather than
+            # something that drifts under its own training.
+            self.encoder.requires_grad_(False)
+            self.decoder.requires_grad_(False)
 
         # Logging.
         self.calculate_precision = calculate_precision
@@ -540,6 +565,7 @@ class Spec2Pep(pl.LightningModule):
         mem_masks: torch.Tensor,
         precursors: torch.Tensor,
         cond_tokens: Optional[torch.Tensor] = None,
+        second: bool = False,
         return_intermediates: bool = False,
     ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """
@@ -564,6 +590,11 @@ class Spec2Pep(pl.LightningModule):
             decoder's ``conditioning_gate``. ``None`` decodes
             unconditionally, which is what every non-chain caller wants
             and what the first chain pass does.
+        second : bool
+            Decode with the chain's second, trainable decoder rather than
+            the frozen pretrained one. Only the second decoder gates its
+            token inputs, so this also decides whether ``cond_tokens``
+            reach the model at all.
         return_intermediates : bool
             Also return the intermediate CTC layers' scores.
 
@@ -591,12 +622,22 @@ class Spec2Pep(pl.LightningModule):
             )
         else:
             tokens = cond_tokens
-        # Gating is harmless on an unconditioned pass, whose embeddings are
-        # already zero, and asking for it either way keeps the two chain
-        # passes identical in everything but their tokens.
-        gate_tokens = self.chain
+        # The gate belongs to the conditioned pass alone. The frozen
+        # decoder is never gated: it is the pretrained model, it is only
+        # ever handed blank frames, and leaving its gate out of every call
+        # is what guarantees its logits do not depend on the gate's value.
+        # A conditioning peptide for the first decoder would therefore
+        # arrive ungated, at full strength and through frozen weights
+        # that have never seen one, so refuse it rather than decode it.
+        if cond_tokens is not None and not second:
+            raise ValueError(
+                "a conditioning peptide belongs to the chain's second "
+                "decoder; pass second=True"
+            )
+        decoder = self.decoder_2 if second else self.decoder
+        gate_tokens = second
         if self.inter_ctc_layers or return_intermediates:
-            scores, intermediates = self.decoder.forward_with_intermediates(
+            scores, intermediates = decoder.forward_with_intermediates(
                 tokens=tokens,
                 memory=memories,
                 memory_key_padding_mask=mem_masks,
@@ -604,7 +645,7 @@ class Spec2Pep(pl.LightningModule):
                 gate_tokens=gate_tokens,
             )
         else:
-            scores = self.decoder(
+            scores = decoder(
                 tokens=tokens,
                 memory=memories,
                 memory_key_padding_mask=mem_masks,
@@ -613,6 +654,43 @@ class Spec2Pep(pl.LightningModule):
             )
             intermediates = []
         return scores, intermediates
+
+    def _frozen_first_pass(
+        self,
+        mzs: torch.Tensor,
+        ints: torch.Tensor,
+        precursors: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Encode spectra and decode their first peptide, without gradients.
+
+        Everything here belongs to the frozen pretrained model, so none
+        of it needs a graph: ``no_grad`` makes that structural rather
+        than a consequence of ``requires_grad``, and keeps the first
+        pass's activations out of memory, which is what pays for the
+        second decoder. It is also what every chain code path goes
+        through, so there is one place to check that the pretrained model
+        is only ever read.
+
+        Parameters
+        ----------
+        mzs : torch.Tensor of shape (n_spectra, n_peaks)
+            The fragment m/z values.
+        ints : torch.Tensor of shape (n_spectra, n_peaks)
+            The fragment intensities.
+        precursors : torch.Tensor of shape (n_spectra, 3)
+            The precursor neutral mass, charge, and m/z.
+
+        Returns
+        -------
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            The encoded spectra, their padding mask, and the first pass's
+            frame-level scores.
+        """
+        with torch.no_grad():
+            memories, mem_masks = self.encoder(mzs, ints)
+            scores, _ = self._decode_pass(memories, mem_masks, precursors)
+        return memories, mem_masks, scores
 
     def _ctc_losses(self, batch: Dict[str, torch.Tensor]) -> Tuple[
         torch.Tensor,
@@ -646,15 +724,16 @@ class Spec2Pep(pl.LightningModule):
             intermediate layers.
         per_spectrum : torch.Tensor of shape (n_spectra,)
             The final layer's loss of each spectrum, which averages to
-            ``loss``. In chain mode it is a spectrum's loss per annotated
-            peptide, whose *weighted* mean is ``loss``.
+            ``loss``. In chain mode only the two-peptide spectra have a
+            loss, so it is shorter than the batch and carries the second
+            pass's loss alone.
         extra : Optional[Dict[str, torch.Tensor]]
             Mode-specific diagnostics to log, or ``None`` when the mode
             has none.
         """
         if self.chain:
-            # The chain runs the decoder twice and needs the encoder
-            # output between the passes, so it does its own forward step.
+            # The chain runs two decoders and needs the encoder output
+            # between the passes, so it does its own forward step.
             loss, aux, per_spectrum, extra = self._chain_losses(batch)
         else:
             extra = None
@@ -720,11 +799,12 @@ class Spec2Pep(pl.LightningModule):
         """
         Log a mode's own diagnostics under ``prefix``.
 
-        Chain mode logs the two passes separately, because the combined
-        objective cannot say which of them moved: `pass1` is the quantity
-        to watch against the checkpoint this model started from, since the
-        passes share every parameter and the second one's gradients reach
-        the first.
+        Chain mode logs the frozen first pass's loss as well as the
+        second pass's, which is the objective. `pass1` should not move at
+        all: nothing trains it, and a drift in it means something is
+        reaching the pretrained weights that should not be. It is logged
+        by label class too, since the second peptide's spectra are a
+        minority and the majority would otherwise hide them.
         """
         if not extra:
             return
@@ -763,7 +843,13 @@ class Spec2Pep(pl.LightningModule):
             on_step=False,
             on_epoch=True,
             sync_dist=True,
-            batch_size=per_spectrum.shape[0],
+            # How many items the loss averages over, so that the epoch
+            # mean weights each batch by its share of them. In chain mode
+            # that is the batch's two-peptide spectra, which can be none:
+            # such a batch has no loss and reports a zero, and the clamp
+            # keeps it from dividing by zero rather than making the zero
+            # meaningful.
+            batch_size=max(per_spectrum.shape[0], 1),
         )
         self._log_ctc_losses("train", loss, total, aux, **log_kwargs)
         self._log_chimeric_split("train", per_spectrum, batch)
@@ -789,6 +875,10 @@ class Spec2Pep(pl.LightningModule):
         logged, so a batch of one kind cannot pull the epoch average
         toward a value it never measured.
 
+        Chimeric mode only. The chain has no single-peptide loss to
+        separate out -- it trains on two-peptide spectra alone -- and
+        logs the frozen first pass by label class in ``extra`` instead.
+
         Parameters
         ----------
         mode : str
@@ -800,7 +890,7 @@ class Spec2Pep(pl.LightningModule):
         suffix : str
             Appended to every logged key.
         """
-        if not (self.chimera or self.chain) or "seq_2" not in batch:
+        if not self.chimera or "seq_2" not in batch:
             return
         chimeric = (batch["seq_2"].to(per_spectrum.device) != 0).any(dim=1)
         for name, mask in (("chimeric", chimeric), ("single", ~chimeric)):
@@ -1442,36 +1532,42 @@ class Spec2Pep(pl.LightningModule):
         Dict[str, torch.Tensor],
     ]:
         """
-        The CTC losses of two peptides decoded in two conditioned passes.
+        The second pass's CTC loss, and the frozen first pass's as a
+        diagnostic.
 
-        The first pass decodes unconditionally. The second is conditioned
-        on the first pass's target, through the frames' own token inputs,
-        and is run only for the spectra whose annotation names two
-        peptides: a single-peptide annotation gives it nothing to be
-        conditioned on and no target to reach, and training it toward
-        silence would suppress the second peptides this model exists to
-        find.
+        The first pass is the pretrained non-chimeric model, frozen: it
+        decodes unconditionally, under ``no_grad``, and contributes
+        nothing to the objective. Only the second decoder trains, on the
+        spectra whose annotation names two peptides, conditioned on the
+        first peptide through the frames' own token inputs. A
+        single-peptide annotation gives it nothing to be conditioned on
+        and no target to reach, and training it toward silence would
+        suppress the second peptides this model exists to find.
 
-        Which annotated peptide is "first" is decided by the first pass
-        itself: the one it explains better under null conditioning, by
-        length-normalized CTC loss. The assignment is therefore
-        permutation-invariant like the parallel model's, costs two CTC
-        calls on logits that already exist, and needs no decode in the
-        training loop -- a rule that decoded the first pass and matched
-        strings would have no answer when neither annotated peptide is
-        what came out.
+        Keeping the first pass out of the objective is the point of the
+        design rather than an economy. The pretrained model's predictions
+        are what a chain is meant to add to, and with its weights frozen
+        and its dropout off they are bit-identical to the checkpoint's
+        throughout training: whatever the second pass learns or fails to
+        learn, nothing is traded away for it, and ``CTCLoss_pass1`` is a
+        flat line that says so.
+
+        Which annotated peptide is "first" is decided by the frozen first
+        pass: the one it explains better, by length-normalized CTC loss.
+        The assignment is therefore permutation-invariant like the
+        parallel model's, costs two CTC calls on logits that already
+        exist, and needs no decode in the training loop -- a rule that
+        decoded the first pass and matched strings would have no answer
+        when neither annotated peptide is what came out. Because the
+        first pass never moves, a spectrum's assignment is also fixed for
+        the whole run, so the second decoder is never asked to chase a
+        target that changed under it.
 
         Teacher forcing: the second pass is conditioned on the annotated
         first peptide, not on what the first pass actually predicted, so
         training never conditions on an error. Inference does, which is
         what the oracle-against-predicted conditioning comparison
         measures.
-
-        Each annotated peptide carries equal weight after length
-        normalization, so the objective is the summed per-peptide loss
-        over ``N_single + 2 * N_double`` peptides rather than a mean over
-        spectra. Weighting by spectrum would make a two-peptide spectrum's
-        peptides count half as much as a one-peptide spectrum's.
 
         Parameters
         ----------
@@ -1482,16 +1578,14 @@ class Spec2Pep(pl.LightningModule):
         -------
         Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor,
               Dict[str, torch.Tensor]]
-            The final layers' combined loss, the mean loss over the
-            intermediate CTC layers or None when there are none, the
-            per-peptide loss of each spectrum, and the diagnostics the
-            training and validation steps log.
+            The second pass's mean loss over the batch's two-peptide
+            spectra, the mean loss over the intermediate CTC layers or
+            None when there are none, that loss per two-peptide spectrum,
+            and the diagnostics the training and validation steps log.
         """
         mzs, ints, precursors, _ = self._process_batch(batch)
-        # Encoded once: both passes read the same spectrum embeddings.
-        memories, mem_masks = self.encoder(mzs, ints)
-        pred, intermediates = self._decode_pass(
-            memories, mem_masks, precursors, return_intermediates=True
+        memories, mem_masks, pred = self._frozen_first_pass(
+            mzs, ints, precursors
         )
 
         truth_a, truth_b = self._pad_to_common_width(
@@ -1516,21 +1610,24 @@ class Spec2Pep(pl.LightningModule):
         # Scored against both annotated peptides, but only the double
         # labels get to choose: with one peptide named, `seq_2` is all
         # padding and its "loss" is the cost of emitting blanks, which
-        # says nothing about an assignment.
-        first_a = normalized(pred, truth_a, len_a)
-        first_b = normalized(pred, truth_b, len_b)
-        take_b = double & (first_b < first_a)
+        # says nothing about an assignment. No gradient anywhere here --
+        # `pred` came back from `_frozen_first_pass` detached.
+        with torch.no_grad():
+            first_a = normalized(pred, truth_a, len_a)
+            first_b = normalized(pred, truth_b, len_b)
+            take_b = double & (first_b < first_a)
 
-        choose = take_b[:, None]
-        first = torch.where(choose, truth_b, truth_a)
-        second = torch.where(choose, truth_a, truth_b)
-        len_second = torch.where(take_b, len_a, len_b)
-        first_loss = torch.where(take_b, first_b, first_a)
+            choose = take_b[:, None]
+            first = torch.where(choose, truth_b, truth_a)
+            second = torch.where(choose, truth_a, truth_b)
+            len_second = torch.where(take_b, len_a, len_b)
+            first_loss = torch.where(take_b, first_b, first_a)
 
-        # One row per spectrum throughout, so the per-spectrum vector and
-        # the mask line up with the batch whatever the second pass skips.
+        # The trained pass, on the two-peptide spectra alone. Their rows
+        # are gathered rather than masked: a single-peptide spectrum has
+        # no target here, and decoding it would spend the memory and the
+        # time of the batch's majority on logits nothing reads.
         rows = double.nonzero(as_tuple=True)[0]
-        second_loss = torch.zeros_like(first_loss)
         second_intermediates: List[torch.Tensor] = []
         if rows.numel():
             pred_2, second_intermediates = self._decode_pass(
@@ -1538,57 +1635,62 @@ class Spec2Pep(pl.LightningModule):
                 mem_masks[rows],
                 precursors[rows],
                 cond_tokens=self._conditioning_tokens(first[rows]),
+                second=True,
                 return_intermediates=True,
             )
-            second_loss[rows] = normalized(
-                pred_2, second[rows], len_second[rows]
-            )
-
-        # 1 for a single-peptide spectrum, 2 for a two-peptide one: the
-        # peptides the spectrum contributes to the objective.
-        weight = torch.ones_like(first_loss) + double.to(first_loss.dtype)
-        n_peptides = weight.sum().clamp(min=1)
-        per_peptide = first_loss + second_loss
-        loss = per_peptide.sum() / n_peptides
-        # What `_log_chimeric_split` averages: a spectrum's loss per
-        # annotated peptide, comparable between the two groups.
-        per_spectrum = per_peptide / weight
+            per_spectrum = normalized(pred_2, second[rows], len_second[rows])
+            loss = per_spectrum.mean()
+        else:
+            # No second peptide in this batch, so nothing to learn from
+            # it. A plain `0.0` would be a loss with no graph, which the
+            # training step cannot backward; tying the zero to a trained
+            # parameter makes the step a genuine no-op instead.
+            per_spectrum = pred.new_zeros(0)
+            loss = self.decoder_2.conditioning_gate.sum() * 0.0
 
         n_double = double.sum().clamp(min=1)
         extra = {
+            # The frozen pass, which trains on nothing and should
+            # therefore not move. Reported over every spectrum and then
+            # by label class, since the two-peptide spectra are the
+            # minority and are the ones the second pass is conditioned
+            # on: a change confined to them would hide in the mean.
             "CTCLoss_pass1": first_loss.mean().detach(),
-            "CTCLoss_pass2": (second_loss.sum() / n_double).detach(),
-            # How often the first pass preferred the annotation's second
+            "CTCLoss_pass1_chimeric": (
+                first_loss[double].mean().detach()
+                if bool(double.any())
+                else first_loss.new_zeros(())
+            ),
+            "CTCLoss_pass1_single": (
+                first_loss[~double].mean().detach()
+                if bool((~double).any())
+                else first_loss.new_zeros(())
+            ),
+            # How often the frozen pass preferred the annotation's second
             # peptide: 0.5 means the written order carries no information,
-            # and a drift toward 0 or 1 means the pass has settled on one.
+            # and a value near 0 or 1 means the pass has settled on one.
+            # Fixed for a given spectrum, the first pass being frozen, so
+            # this reports the data rather than a training trajectory.
             "chain_assign_second_first": (take_b.sum() / n_double)
             .to(loss.dtype)
             .detach(),
-            "chain_gate": self.decoder.conditioning_gate.detach().reshape(()),
+            "chain_gate": (
+                self.decoder_2.conditioning_gate.detach().reshape(())
+            ),
+            # How much of each batch the objective is computed on.
+            "chain_n_double": double.sum().to(loss.dtype).detach(),
         }
 
-        if not intermediates:
+        if not second_intermediates:
             return loss, None, per_spectrum, extra
 
-        # The same objective on each scored layer, under the final layer's
-        # assignment: letting a layer pick its own would point the
-        # auxiliary losses at a different peptide from the one the final
-        # loss is training toward.
-        aux = []
-        for depth, scores in enumerate(intermediates):
-            layer_first = torch.where(
-                take_b,
-                normalized(scores, truth_b, len_b),
-                normalized(scores, truth_a, len_a),
-            )
-            layer_second = torch.zeros_like(layer_first)
-            if rows.numel():
-                layer_second[rows] = normalized(
-                    second_intermediates[depth],
-                    second[rows],
-                    len_second[rows],
-                )
-            aux.append((layer_first + layer_second).sum() / n_peptides)
+        # The same objective on each scored layer of the second decoder,
+        # under the final layer's assignment -- which is the frozen first
+        # pass's, so every layer is pointed at the same peptide.
+        aux = [
+            normalized(scores, second[rows], len_second[rows]).mean()
+            for scores in second_intermediates
+        ]
         return loss, torch.stack(aux).mean(), per_spectrum, extra
 
     def validation_step(
@@ -1627,7 +1729,13 @@ class Spec2Pep(pl.LightningModule):
             on_step=False,
             on_epoch=True,
             sync_dist=True,
-            batch_size=per_spectrum.shape[0],
+            # How many items the loss averages over, so that the epoch
+            # mean weights each batch by its share of them. In chain mode
+            # that is the batch's two-peptide spectra, which can be none:
+            # such a batch has no loss and reports a zero, and the clamp
+            # keeps it from dividing by zero rather than making the zero
+            # meaningful.
+            batch_size=max(per_spectrum.shape[0], 1),
         )
 
         # Every file is logged under its own name. Main files
@@ -2002,14 +2110,16 @@ class Spec2Pep(pl.LightningModule):
             The first and second passes' frame-level scores.
         """
         mzs, ints, precursors, _ = self._process_batch(batch)
-        memories, mem_masks = self.encoder(mzs, ints)
-        logits, _ = self._decode_pass(memories, mem_masks, precursors)
+        memories, mem_masks, logits = self._frozen_first_pass(
+            mzs, ints, precursors
+        )
         sequences, _, stops = self._ctc_decode(logits)
         logits_2, _ = self._decode_pass(
             memories,
             mem_masks,
             precursors,
             cond_tokens=self._decoded_conditioning(sequences, stops),
+            second=True,
         )
         return [logits, logits_2]
 
@@ -2751,8 +2861,9 @@ class Spec2Pep(pl.LightningModule):
             # Encoded here rather than in `_forward_step`, so that the
             # second pass can be decoded from the same spectrum embeddings:
             # the encoder runs once however many peptides come out.
-            memories, mem_masks = self.encoder(mzs, ints)
-            logits, _ = self._decode_pass(memories, mem_masks, precursors)
+            memories, mem_masks, logits = self._frozen_first_pass(
+                mzs, ints, precursors
+            )
         else:
             logits, _ = self._forward_step(batch)
 
@@ -2771,6 +2882,7 @@ class Spec2Pep(pl.LightningModule):
                     [one.tokens for one in first],
                     [one.stop for one in first],
                 ),
+                second=True,
             )
             slots = [
                 first,
@@ -3405,11 +3517,21 @@ class Spec2Pep(pl.LightningModule):
 
         ``load_from_checkpoint`` loads strictly, so a checkpoint written
         before a parameter existed is rejected outright rather than having
-        the parameter default. The conditioning gate is exactly that case:
-        the chain is warm-started from a single-peptide checkpoint trained
-        without one, and a zero gate is what it should arrive with anyway,
-        since that reproduces the predictions the checkpoint was saved
-        for. Inserting it here, before the state dict is loaded, keeps the
+        the parameter default. Two of the chain's parameters are that
+        case, since it is warm-started from a single-peptide checkpoint
+        that has neither:
+
+        - The second decoder, which is initialized from the pretrained
+          first one. Copying the checkpoint's own ``decoder.*`` into
+          ``decoder_2.*`` is what "initialized from the pretrained
+          decoder" means; building it from scratch would throw away the
+          only thing it has to start from, and the second peptide's
+          spectra are far too few to learn a decoder from nothing.
+        - The conditioning gate, which starts at zero, so that the
+          second decoder begins as an exact copy of the pretrained one,
+          predicting what it predicted before conditioning existed.
+
+        Inserting them here, before the state dict is loaded, keeps the
         strict check in place for every other key.
 
         Parameters
@@ -3420,13 +3542,64 @@ class Spec2Pep(pl.LightningModule):
         state = checkpoint.get("state_dict")
         if state is None:
             return
-        gate = "decoder.conditioning_gate"
-        if gate not in state:
+        if self.chain:
+            copied = 0
+            # The gate is deliberately not copied: a checkpoint that has
+            # one trained it for some other purpose, and the second
+            # decoder has to start closed whatever the first one carries.
+            for key in [k for k in state if k.startswith("decoder.")]:
+                if key.endswith(".conditioning_gate"):
+                    continue
+                mirror = f"decoder_2.{key[len('decoder.'):]}"
+                if mirror not in state:
+                    state[mirror] = state[key].clone()
+                    copied += 1
+            if copied:
+                logger.info(
+                    "Checkpoint holds one decoder; initializing the chain's "
+                    "second decoder from it (%d tensors copied).",
+                    copied,
+                )
+        gates = ["decoder.conditioning_gate"]
+        if self.chain:
+            gates.append("decoder_2.conditioning_gate")
+        missing = [gate for gate in gates if gate not in state]
+        for gate in missing:
             state[gate] = torch.zeros_like(self.decoder.conditioning_gate)
+        if missing:
             logger.info(
                 "Checkpoint predates the conditioning gate; starting it at "
                 "zero, so the loaded model predicts as it was saved."
             )
+
+    def train(self, mode: bool = True) -> "Spec2Pep":
+        """
+        Set training mode, keeping the chain's frozen modules in eval.
+
+        ``requires_grad_(False)`` stops the gradients but not the
+        dropout: left in training mode the frozen encoder and first
+        decoder would drop a different subset of activations every step,
+        so the first pass's predictions -- and with them the assignment
+        the second pass is trained under -- would vary batch to batch,
+        and would differ from what the same weights predict at
+        inference. The pretrained model has to behave here exactly as the
+        checkpoint it came from does.
+
+        Parameters
+        ----------
+        mode : bool
+            Whether to set training mode (``True``) or evaluation mode.
+
+        Returns
+        -------
+        Spec2Pep
+            This model.
+        """
+        super().train(mode)
+        if self.chain and mode:
+            self.encoder.eval()
+            self.decoder.eval()
+        return self
 
     def on_train_start(self):
         """Log optimizer settings."""
@@ -3500,6 +3673,8 @@ class Spec2Pep(pl.LightningModule):
             if isinstance(module, torch.nn.Embedding):
                 aux_ids.update(id(p) for p in module.parameters())
         aux_ids.update(id(p) for p in self.decoder.final.parameters())
+        if self.decoder_2 is not None:
+            aux_ids.update(id(p) for p in self.decoder_2.final.parameters())
         muon_params, aux_params = [], []
         for p in self.parameters():
             if not p.requires_grad:

@@ -14,6 +14,7 @@ tests below pin that structure down.
 """
 
 import collections
+import re
 
 import numpy as np
 import pytest
@@ -703,3 +704,142 @@ def test_chain_data_and_prediction(tmp_path, mgf_chimera, tiny_config_chain):
     runner.model.on_predict_batch_end(psms)
     assert len(runner.model.out_writer.psms) == len(psms)
     assert all(np.isfinite(p.calc_mz) for p in runner.model.out_writer.psms)
+
+
+# -- the control arm: the same chain with the conditioned pass unweighted --
+
+
+def test_the_control_arm_is_the_first_pass_alone():
+    """At weight 0 the objective is pass 1 over the chimeric spectra.
+
+    The FT control finetunes on the same spectra, through the same code,
+    with the conditioning earning nothing. A plain non-chimeric finetune
+    cannot even read a "PEP1:PEP2" annotation, so it would train on
+    different data and control for nothing.
+    """
+    model = _model(chain_second_weight=0.0)
+    batch = _annotated_batch(
+        model, [("PEPTIDEK", ""), ("PEPTIDEK", "LESLIEK")]
+    )
+    loss, _, per_spectrum, extra = model._chain_losses(batch)
+
+    assert _value(extra, "chain_second_weight") == 0.0
+    assert per_spectrum.shape == (1,)
+    # Pass 1 alone, not the two passes' mean.
+    assert torch.allclose(loss, extra["CTCLoss_pass1"][0])
+    assert not torch.allclose(
+        loss, (extra["CTCLoss_pass1"][0] + extra["CTCLoss_pass2"][0]) / 2
+    )
+
+
+def test_the_control_still_reports_the_conditioned_pass():
+    """Pass 2 is measured at weight 0, which is the control's whole point.
+
+    What the conditioned pass does while only pass 1 trains is the curve
+    the control exists to draw, and an unmeasured curve cannot draw it.
+    """
+    model = _model(chain_second_weight=0.0)
+    batch = _annotated_batch(model, [("PEPTIDEK", "LESLIEK")])
+    _, _, _, extra = model._chain_losses(batch)
+
+    assert _value(extra, "CTCLoss_pass2") > 0.0
+    assert extra["CTCLoss_pass2"][1] == 1
+
+
+def test_the_control_puts_no_gradient_on_the_gate():
+    """With pass 2 unweighted the gate cannot move, so it stays shut.
+
+    That is what keeps the control unconditional: a gate that never opens
+    keeps pass 2 equal to pass 1 for the whole run.
+    """
+    model = _model(chain_second_weight=0.0)
+    batch = _annotated_batch(model, [("PEPTIDEK", "LESLIEK")])
+    loss, _, _, _ = model._chain_losses(batch)
+    loss.backward()
+
+    gate = model.decoder.conditioning_gate
+    assert gate.grad is None or float(gate.grad.abs().sum()) == 0.0
+    # The trunk still trains: the control is a finetune, not a freeze.
+    assert any(
+        p.grad is not None and float(p.grad.abs().sum()) > 0.0
+        for p in model.encoder.parameters()
+    )
+
+
+def test_the_weighted_objective_stays_on_one_scale():
+    """Dividing by (1 + w) keeps the arms' valid_CTCLoss comparable."""
+    batch_peptides = [("PEPTIDEK", "LESLIEK")]
+    losses = {}
+    for weight in (0.0, 1.0):
+        model = _model(chain_second_weight=weight)
+        torch.manual_seed(0)
+        batch = _annotated_batch(model, batch_peptides)
+        loss, _, _, extra = model._chain_losses(batch)
+        first = float(extra["CTCLoss_pass1"][0])
+        second = float(extra["CTCLoss_pass2"][0])
+        losses[weight] = (float(loss), first, second)
+
+    loss0, first0, second0 = losses[0.0]
+    loss1, first1, second1 = losses[1.0]
+    assert loss0 == pytest.approx(first0, rel=1e-5)
+    assert loss1 == pytest.approx((first1 + second1) / 2, rel=1e-5)
+
+
+def test_the_weight_is_refused_without_the_chain():
+    """It weighs the chain's conditioned pass and means nothing else."""
+    with pytest.raises(ValueError, match="only weighs the chain"):
+        Spec2Pep(
+            dim_model=8,
+            n_head=2,
+            dim_feedforward=8,
+            n_layers=1,
+            decoder_frames=20,
+            tokenizer=_tokenizer(),
+            chimera=False,
+            chain=False,
+            chain_second_weight=0.0,
+        )
+
+
+def test_a_negative_weight_is_refused():
+    """A negative weight would reward getting the second peptide wrong."""
+    with pytest.raises(ValueError, match="cannot be negative"):
+        _model(chain_second_weight=-1.0)
+
+
+def test_the_control_config_round_trips(tmp_path):
+    """`chain: true` with weight 0 is a valid config; weight 0 alone is not.
+
+    The config is validated in ``Config.__init__``, so each case is a
+    file, not a mutated object.
+    """
+    assert Config().chain_second_weight == 1.0
+
+    # A user config has to list every non-optional key, so each case
+    # starts from the packaged one and rewrites the keys under test.
+    def _written(name, **keys):
+        path = tmp_path / name
+        Config.copy_default(str(path))
+        text = path.read_text()
+        for key, value in keys.items():
+            text = re.sub(
+                rf"^{key}:.*$", f"{key}: {value}", text, flags=re.MULTILINE
+            )
+        path.write_text(text)
+        return str(path)
+
+    config = Config(
+        _written(
+            "control.yaml",
+            chimera="false",
+            chain="true",
+            chain_second_weight="0.0",
+            decoder_frames="100",
+        )
+    )
+    assert config.chain is True
+    assert config.chain_second_weight == 0.0
+
+    orphan = _written("orphan.yaml", chain="false", chain_second_weight="0.0")
+    with pytest.raises(ValueError, match="only weighs the chain"):
+        Config(orphan)

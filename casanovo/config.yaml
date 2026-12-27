@@ -110,6 +110,24 @@ chimera: true
 # both at once, which is refused. A chain run sets chimera false, chain true
 # and decoder_frames 100, all three together.
 chain: false
+# Chain mode only. How much of the objective the conditioned pass carries:
+#
+#   L = sum over two-peptide spectra [l1 + w * l2] / ((1 + w) * N)
+#
+# One is the chain. Zero is its control, which finetunes on the same spectra
+# through the same code with the conditioning earning nothing, so the two arms
+# differ in this number and nothing else -- the alternative, a plain
+# non-chimeric finetune, cannot even read a "PEP1:PEP2" annotation, so it
+# would train on different data and control for nothing.
+#
+# The weighted mean keeps the loss on the scale of a single-peptide run's CTC
+# loss at any weight, so the arms' valid_CTCLoss can be read side by side.
+#
+# At zero the second pass still runs, detached, and CTCLoss_pass2 is still
+# logged: what pass 2 does while only pass 1 trains is the control's whole
+# point, and an unmeasured curve cannot say it. The gate then has no gradient,
+# stays shut, and keeps pass 2 equal to pass 1 throughout.
+chain_second_weight: 1.0
 # Chimeric and chain modes only. Two predictions on one spectrum that explain
 # mostly the same fragment peaks are two variants of one peptide, not two
 # peptides. Each

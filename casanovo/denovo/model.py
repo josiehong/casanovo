@@ -1,6 +1,7 @@
 """A de novo peptide sequencing model."""
 
 import collections
+import contextlib
 import inspect
 import itertools
 import logging
@@ -229,6 +230,7 @@ class Spec2Pep(pl.LightningModule):
         chimera: bool = False,
         chimera_max_peak_iou: Optional[float] = None,
         chain: bool = False,
+        chain_second_weight: float = 1.0,
         **kwargs: Dict,
     ):
         super().__init__()
@@ -362,6 +364,25 @@ class Spec2Pep(pl.LightningModule):
             raise ValueError(
                 "chimera and chain are alternative ways to sequence two "
                 "peptides from one spectrum; enable at most one"
+            )
+        # How much of the objective the conditioned pass carries. One is
+        # the chain; zero is the control that finetunes on the same
+        # spectra, through the same code, with the conditioning earning
+        # nothing -- so the two arms differ in this number and nothing
+        # else. The second pass still runs at zero, detached, because the
+        # control's whole job is to say what pass 2 does when only pass 1
+        # trains, and that curve is unreadable if it is never measured.
+        self.chain_second_weight = float(chain_second_weight)
+        if self.chain_second_weight < 0:
+            raise ValueError(
+                "chain_second_weight scales the conditioned pass's share "
+                f"of the objective and cannot be negative, got "
+                f"{chain_second_weight}"
+            )
+        if not chain and self.chain_second_weight != 1.0:
+            raise ValueError(
+                "chain_second_weight only weighs the chain's conditioned "
+                "pass; it means nothing with chain disabled"
             )
         # Conditioning a pass on a peptide longer than the frames would
         # silently drop its tail, so say so once if the data holds any.
@@ -1671,19 +1692,30 @@ class Spec2Pep(pl.LightningModule):
         # the time of the batch's majority on logits nothing reads.
         rows = double.nonzero(as_tuple=True)[0]
         second_intermediates: List[torch.Tensor] = []
+        weight = self.chain_second_weight
         if rows.numel():
-            pred_2, second_intermediates = self._decode_pass(
-                memories[rows],
-                mem_masks[rows],
-                precursors[rows],
-                cond_tokens=self._conditioning_tokens(first[rows]),
-                second=True,
-                return_intermediates=True,
+            # At weight zero the conditioned pass is a diagnostic rather
+            # than a term, so it runs without building a graph: the
+            # control trains pass 1 alone, and the gate, having no
+            # gradient, stays shut and keeps pass 2 equal to pass 1.
+            with torch.no_grad() if weight == 0 else contextlib.nullcontext():
+                pred_2, second_intermediates = self._decode_pass(
+                    memories[rows],
+                    mem_masks[rows],
+                    precursors[rows],
+                    cond_tokens=self._conditioning_tokens(first[rows]),
+                    second=True,
+                    return_intermediates=True,
+                )
+                second_loss = normalized(
+                    pred_2, second[rows], len_second[rows]
+                )
+            # A weighted mean over the two passes, so the number stays on
+            # the scale of a single-peptide run's CTC loss at any weight
+            # and the arms' `valid_CTCLoss` can be read side by side.
+            per_spectrum = (first_loss[rows] + weight * second_loss) / (
+                1 + weight
             )
-            second_loss = normalized(pred_2, second[rows], len_second[rows])
-            # Per annotated peptide, so the number is on the same scale as
-            # a single-peptide run's CTC loss and as the parallel model's.
-            per_spectrum = (first_loss[rows] + second_loss) / 2
             loss = per_spectrum.mean()
         else:
             # No second peptide in this batch, so nothing to learn from
@@ -1754,6 +1786,12 @@ class Spec2Pep(pl.LightningModule):
                 double.sum().to(loss.dtype).detach(),
                 n_all,
             ),
+            # Which arm wrote this row. A constant, logged so that two
+            # runs' metrics.csv can be told apart without their configs.
+            "chain_second_weight": (
+                torch.as_tensor(weight, dtype=loss.dtype, device=loss.device),
+                n_all,
+            ),
         }
 
         if not second_intermediates:
@@ -1770,8 +1808,15 @@ class Spec2Pep(pl.LightningModule):
                 normalized(intermediates[depth], truth_b, len_b)[rows],
                 normalized(intermediates[depth], truth_a, len_a)[rows],
             )
+            if weight == 0:
+                # The control's auxiliary losses train pass 1 alone, to
+                # match its objective at every scored depth.
+                aux.append(layer_first.mean())
+                continue
             layer_second = normalized(scores, second[rows], len_second[rows])
-            aux.append(((layer_first + layer_second) / 2).mean())
+            aux.append(
+                ((layer_first + weight * layer_second) / (1 + weight)).mean()
+            )
         return loss, torch.stack(aux).mean(), per_spectrum, extra
 
     def validation_step(

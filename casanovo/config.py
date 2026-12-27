@@ -34,6 +34,7 @@ _config_deprecated = dict(
 _config_optional = frozenset(
     {
         "chain",
+        "chain_second_weight",
         "charge_range",
         "chimera",
         "chimera_max_peak_iou",
@@ -113,6 +114,7 @@ class Config:
         chimera=bool,
         chimera_max_peak_iou=float,
         chain=bool,
+        chain_second_weight=float,
         predict_batch_size=int,
         top_match=int,
         accelerator=str,
@@ -252,6 +254,18 @@ class Config:
                 "chimera and chain are alternative ways to sequence two "
                 "peptides from one spectrum -- two slots of one decoder "
                 "pass, or two conditioned passes -- so enable at most one"
+            )
+        weight = self._params["chain_second_weight"]
+        if weight < 0:
+            raise ValueError(
+                "chain_second_weight scales the conditioned pass's share of "
+                f"the objective and cannot be negative, got {weight}"
+            )
+        if not self._params["chain"] and weight != 1.0:
+            raise ValueError(
+                "chain_second_weight only weighs the chain's conditioned "
+                f"pass, but chain is false and the weight is {weight}; the "
+                "control arm sets chain true and the weight to 0"
             )
         frames = self._params["decoder_frames"]
         needed = self._params["max_peptide_len"]
